@@ -13,10 +13,15 @@ struct MicRuntimeStatus {
     uint32_t touchTriggerCount = 0;
     uint32_t storedRecordingCount = 0;
     const char* recordingSource = "none";
+    const char* lastFinishReason = "none";
+    uint32_t lastRecordingDurationMs = 0;
+    bool lastRecordingStored = false;
+    uint32_t maxRecordingMs = 0;
+    uint32_t silenceHoldMs = 0;
 };
 
 bool initMicrophone();
-bool suspendMicrophoneCapture();
+bool suspendMicrophoneCapture(bool discardStoredRecording = true);
 bool isMicrophoneCaptureStopped();
 void serviceMicrophoneResume();
 void updateMicrophone();

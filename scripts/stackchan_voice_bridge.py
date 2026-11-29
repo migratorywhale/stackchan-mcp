@@ -415,6 +415,10 @@ def main() -> int:
         if _consumer_lock is None:
             return 2
 
+    print_event({
+        "type": "start", "timestamp": utc_now(), "asr_model": config.fish_asr_model,
+        "lang": args.lang, "dry_run": args.dry_run,
+    })
     while True:
         try:
             touch_pet_events = 0

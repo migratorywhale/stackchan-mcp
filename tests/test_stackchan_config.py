@@ -40,7 +40,7 @@ def test_existing_dataclass_constructors_need_no_elevenlabs_fields(positional):
     previous_fields = {
         item.name: getattr(loaded, item.name)
         for item in fields(loaded)
-        if not item.name.startswith("elevenlabs_")
+        if not item.name.startswith("elevenlabs_") and item.name != "fish_asr_model"
     }
 
     if positional:

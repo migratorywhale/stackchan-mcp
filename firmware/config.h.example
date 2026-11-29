@@ -6,23 +6,32 @@
 #define WIFI_NETWORK_COUNT 2
 
 // WiFi設定
-// 0: 自宅
+// 0: Primary network
 #define WIFI_SSID_0       "your-ssid"
 #define WIFI_PASSWORD_0   "your-password"
-// 1: スマホホットスポット → スマホアプリ
-#define WIFI_SSID_1     "your-hotspot-ssid"      
-#define WIFI_PASSWORD_1 "your_hotspot_pass" 
+// 1: Fallback network
+#define WIFI_SSID_1     "your-hotspot-ssid"
+#define WIFI_PASSWORD_1 "your-hotspot-password"
+
+// Optional latency experiment: set to 1 to disable station power saving.
+// At 0 the firmware leaves the SDK's power policy untouched.
+// #define STACKCHAN_WIFI_DISABLE_POWER_SAVE 1
 
 // スピーカー設定
 #define SPEAKER_VOLUME  200
 
 // マイク設定
 #define MIC_SAMPLE_RATE           16000
+// Longer captures are opt-in, e.g. 15 seconds with a 2500 ms silence hold.
+#ifndef MIC_MAX_RECORD_SECONDS
 #define MIC_MAX_RECORD_SECONDS    8
+#endif
 #define MIC_TRIGGER_RMS           0.0095f
 #define MIC_TRIGGER_HOLD_MS       280
 #define MIC_SILENCE_RMS           0.0020f
+#ifndef MIC_SILENCE_HOLD_MS
 #define MIC_SILENCE_HOLD_MS       1500
+#endif
 #define MIC_FRAME_SAMPLES         1600
 #define MIC_MIN_VALID_SAMPLES     5200
 #define MIC_VOICE_CONFIRM_RMS     0.004f

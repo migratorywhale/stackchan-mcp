@@ -143,7 +143,15 @@ and patches only this worktree's generated `.pio/libdeps` copy: its hard-coded
 15 KiB frame limit becomes overrideable, and receive payloads use PSRAM. The
 build sets `WEBSOCKETS_MAX_DATA_SIZE=131108` (128 KiB + 36-byte envelope); a
 compile-time assertion verifies the override. Fragmented messages are also
-bounded. A dependency upgrade must revalidate this compatibility patch.
+bounded. A dependency upgrade must revalidate this compatibility patch. For
+`last_snapshot_transfer`, the bounded TLS binary path counts locally accepted
+payload bytes (including the SCB1 envelope, excluding the WebSocket header).
+Small internally packed frames and returns before this path report JSON `null`
+for all trace fields, even on success. On traced sends, failure fields are
+`null` on success and `max_ok_write_ms` is `null` until a payload chunk has
+completed. `tcp_connected_after_failure` is a boolean only when the socket
+was sampled after a failed write. A measured zero or `false` is not missing
+data, and local acceptance does not confirm relay receipt.
 
 Rehearsal checks (no device or private `src/config.h` needed):
 

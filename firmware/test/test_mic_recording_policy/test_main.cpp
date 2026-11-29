@@ -1,6 +1,16 @@
 #include <unity.h>
 
+#include "config_defaults.h"
 #include "mic_recording_policy.h"
+
+void test_fallback_recording_defaults_remain_conservative() {
+    TEST_ASSERT_EQUAL_UINT(8, MIC_MAX_RECORD_SECONDS);
+    TEST_ASSERT_EQUAL_UINT(1500, MIC_SILENCE_HOLD_MS);
+    TEST_ASSERT_EQUAL_UINT(256044, MIC_SAMPLE_RATE * MIC_MAX_RECORD_SECONDS * 2 + 44);
+    TEST_ASSERT_EQUAL_FLOAT(0.0095f, MIC_TRIGGER_RMS);
+    TEST_ASSERT_EQUAL_FLOAT(0.0020f, MIC_SILENCE_RMS);
+    TEST_ASSERT_EQUAL_FLOAT(0.004f, MIC_VOICE_CONFIRM_RMS);
+}
 
 void test_idle_accepts_touch_regardless_of_previous_source() {
     TEST_ASSERT_TRUE(canReplaceWithTouch(MIC_IDLE, RecordingSource::VOICE));
@@ -32,6 +42,7 @@ void test_sending_is_not_interrupted() {
 
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_fallback_recording_defaults_remain_conservative);
     RUN_TEST(test_idle_accepts_touch_regardless_of_previous_source);
     RUN_TEST(test_touch_replaces_ambient_trigger);
     RUN_TEST(test_touch_takes_over_ambient_recording);

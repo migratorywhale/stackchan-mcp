@@ -103,7 +103,7 @@ static void test_playback_resume_cannot_unmute_booth() {
 
 static void test_reboot_restores_booth_before_capture() {
     TEST_ASSERT_TRUE(setBoothMode(true));
-    boothMode = false;
+    inputMode = InputMode::NORMAL;
     persisted = false;
     M5.Mic.running = true;
     TEST_ASSERT_TRUE(initBoothMode());
@@ -122,7 +122,7 @@ static void test_unreadable_setting_blocks_capture() {
 
 static void test_corrupt_or_failed_read_does_not_unmute() {
     testNvs.exists = true;
-    testNvs.value = 2;
+    testNvs.value = 3;
     TEST_ASSERT_FALSE(initBoothMode());
     TEST_ASSERT_TRUE(isBoothMode());
     testNvs.value = 0;

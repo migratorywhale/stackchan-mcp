@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import wave
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -206,6 +208,7 @@ def test_server_entrypoint_registers_expected_tools(monkeypatch):
         "stackchan_sense",
         "stackchan_config_summary",
         "stackchan_playback_status",
+        "stackchan_power_status",
         "stackchan_voice_inbox",
         "stackchan_voice_inbox_clear",
     }
@@ -290,6 +293,7 @@ def test_registered_mcp_tools_return_json_serializable_content(monkeypatch, tmp_
         "stackchan_sense": {},
         "stackchan_config_summary": {},
         "stackchan_playback_status": {},
+        "stackchan_power_status": {},
         "stackchan_voice_inbox": {"limit": 10},
         "stackchan_voice_inbox_clear": {},
     }
@@ -306,7 +310,7 @@ def test_audio_url_uses_configured_host_and_port():
 
 
 def test_speech_confirmation_omits_transport_diagnostics():
-    result = format_speech_confirmation("你好，小克" * 20)
+    result = format_speech_confirmation("你好，世界" * 20)
 
     assert result.startswith("🗣️ Stack-chan is saying: \"")
     assert "transport=" not in result
@@ -325,6 +329,25 @@ def test_speech_tracking_duration_uses_deployment_minimum(monkeypatch):
     monkeypatch.setenv("STACKCHAN_FACE_TRACK_DURATION_SEC", "20")
 
     assert speech_tracking_duration("short") == 20.0
+
+
+@pytest.mark.parametrize("transport", ["direct", "relay"])
+@pytest.mark.parametrize("engine", ["fish-audio", "elevenlabs", "edge-tts"])
+def test_paused_speech_has_no_playback_or_synthesis_side_effects(monkeypatch, transport, engine):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("paused speech must not start synthesis, tracking, or playback")
+
+    for name in ["signal_face_tracking", "start_audio_server", "post_preferred_pcm_stream", "post_pcm_stream"]:
+        monkeypatch.setattr(f"mcp_server.mcp_tools.{name}", forbidden)
+    monkeypatch.setattr("mcp_server.audio_processing.generate_tts", forbidden)
+    config = make_config(audio_mode="paused", transport=transport, tts_engine=engine)
+    mcp = FakeFastMCP()
+    register_tools(mcp, object(), config, image_cls=None)
+
+    assert not can_stream_pcm(config)
+    result = mcp.tools["stackchan_say"]("do not play this")
+    assert "Speech paused" in result
+    assert "nothing was synthesized or sent" in result
 
 
 def test_stackchan_say_audit_log_records_length_without_speech_text(monkeypatch, tmp_path, caplog):
@@ -484,8 +507,12 @@ def test_load_config_accepts_explicit_audio_modes(monkeypatch):
     monkeypatch.setenv("STACKCHAN_AUDIO_MODE", "pcm")
     pcm_config = load_config()
 
+    monkeypatch.setenv("STACKCHAN_AUDIO_MODE", "paused")
+    paused_config = load_config()
+
     assert auto_config.audio_mode == "auto"
     assert pcm_config.audio_mode == "pcm"
+    assert paused_config.audio_mode == "paused"
 
 
 def test_load_config_accepts_explicit_pcm_transports(monkeypatch):
@@ -654,10 +681,10 @@ def test_voice_bridge_reloads_rotated_frontend_token(monkeypatch, tmp_path):
 
 
 def test_voice_bridge_only_appends_non_empty_transcripts_to_inbox():
-    assert should_append_to_inbox({"type": "transcript", "text": "小记，你好。"})
+    assert should_append_to_inbox({"type": "transcript", "text": "设备测试。"})
     assert not should_append_to_inbox({"type": "transcript", "text": ""})
     assert not should_append_to_inbox({"type": "transcript", "text": "   "})
-    assert not should_append_to_inbox({"type": "idle", "text": "小记，你好。"})
+    assert not should_append_to_inbox({"type": "idle", "text": "设备测试。"})
 
 
 def test_voice_bridge_reads_touch_source_from_audio_status():
@@ -683,7 +710,7 @@ def test_voice_bridge_touch_recording_bypasses_wake_word_and_uses_touch_prefix(m
         lambda reason: tracking_signals.append(reason),
     )
     args = argparse.Namespace(
-        wake_session_id="117067d6-1111-2222-3333-444444444444",
+        wake_session_id="00000000-0000-4000-8000-000000000001",
         wake_session_title="",
         wake_url="http://127.0.0.1:3200/wake",
         wake_token="agent-token",
@@ -695,7 +722,7 @@ def test_voice_bridge_touch_recording_bypasses_wake_word_and_uses_touch_prefix(m
         wake_quiet_minutes=0,
         prompt_prefix="[Stack-chan语音输入] ",
         touch_prompt_prefix="[Stack-chan语音输入] （触摸）",
-        wake_words="小塔,机器人",
+        wake_words="测试器,机器人",
     )
     event = {
         "type": "transcript",
@@ -758,7 +785,7 @@ def test_voice_bridge_forwards_touch_pet_without_prefix_or_wake_word(monkeypatch
         lambda reason: tracking_signals.append(reason),
     )
     args = argparse.Namespace(
-        wake_session_id="117067d6-1111-2222-3333-444444444444",
+        wake_session_id="00000000-0000-4000-8000-000000000001",
         wake_session_title="",
         wake_url="http://127.0.0.1:3200/wake",
         wake_token="agent-token",
@@ -770,7 +797,7 @@ def test_voice_bridge_forwards_touch_pet_without_prefix_or_wake_word(monkeypatch
         wake_quiet_minutes=0,
         prompt_prefix="[Stack-chan语音输入] ",
         touch_prompt_prefix="[Stack-chan语音输入] （触摸）",
-        wake_words="小塔,机器人",
+        wake_words="测试器,机器人",
     )
     event = build_touch_pet_event()
 
@@ -874,6 +901,33 @@ def test_voice_upload_requires_fish_key_before_processing(tmp_path):
         )
 
 
+@pytest.mark.parametrize("asr_failure", [False, True])
+def test_upload_response_keeps_local_recording_path_private(monkeypatch, tmp_path, asr_failure):
+    receiver = stackchan_voice_upload_server
+    path = str(tmp_path / "private-recording.wav")
+    event = {"type": "transcript", "text": "test", "wav_path": path}
+    handler = Mock(path="/voice/upload", client_address=("127.0.0.1", 1),
+                   headers={"Content-Length": "4"}, rfile=io.BytesIO(b"RIFF"))
+    options = handler.voice_server.options
+    options.max_bytes = 1024
+    options.inbox_path = tmp_path / "inbox.jsonl"
+    handler.voice_server.config.fish_audio_key = "fake-key"
+    monkeypatch.setattr(receiver, "process_uploaded_wav",
+                        Mock(return_value=event, side_effect=OSError(path) if asr_failure else None))
+    for name in ("resolve_frontend_wake_session", "resolve_frontend_token"):
+        monkeypatch.setattr(receiver, name, Mock(return_value=""))
+    monkeypatch.setattr(receiver, "forward_to_frontend", Mock(return_value={"ok": False}))
+    reply = Mock()
+    monkeypatch.setattr(receiver, "write_json", reply)
+    receiver.VoiceUploadHandler.do_POST(handler)
+    _, status, body = reply.call_args.args
+    assert status == (500 if asr_failure else 200)
+    assert path not in json.dumps(body)
+    if not asr_failure:
+        assert body["event"]["text"] == "test"
+        assert read_events(path=options.inbox_path)[0]["wav_path"] == path
+
+
 def test_voice_upload_frontend_forwarding_skips_without_config():
     result = stackchan_voice_upload_server.forward_to_frontend(
         {"text": "你好"},
@@ -893,7 +947,7 @@ def test_voice_upload_recorder_page_exposes_upload_ui():
             max_bytes=1024,
             inbox_path=None,
             wake_url="http://127.0.0.1:3200/wake",
-            wake_session_id="117067d6-1111-2222-3333-444444444444",
+            wake_session_id="00000000-0000-4000-8000-000000000001",
             wake_session_title="",
             wake_token="",
             wake_model="",
@@ -903,7 +957,7 @@ def test_voice_upload_recorder_page_exposes_upload_ui():
             wake_force=True,
             wake_quiet_minutes=0,
             prompt_prefix="[Stack-chan语音输入] ",
-            wake_words=("小塔", "机器人"),
+            wake_words=("测试器", "机器人"),
             upload_token="secret-token-for-test",
             upload_rate_per_minute=12,
             upload_rate_window_seconds=60,
@@ -915,7 +969,7 @@ def test_voice_upload_recorder_page_exposes_upload_ui():
     assert "/voice/upload" in html
     assert "X-Stackchan-Upload-Token" in html
     assert "secret-token-for-test" not in html
-    assert "小塔 / 机器人" in html
+    assert "测试器 / 机器人" in html
 
 
 def test_voice_upload_default_prompt_prefix_separates_frontend_upload(monkeypatch):
@@ -933,7 +987,7 @@ def test_voice_upload_resolves_latest_wake_session(monkeypatch):
 
     def fake_resolve(session_id, title=""):
         resolved.append((session_id, title))
-        return "117067d6-1111-2222-3333-444444444444"
+        return "00000000-0000-4000-8000-000000000001"
 
     monkeypatch.setattr(stackchan_voice_upload_server, "resolve_wake_session", fake_resolve)
 
@@ -944,7 +998,7 @@ def test_voice_upload_resolves_latest_wake_session(monkeypatch):
             inbox_path=None,
             wake_url="http://127.0.0.1:3200/wake",
             wake_session_id="latest",
-            wake_session_title="起居室",
+            wake_session_title="示例会话",
             wake_token="agent-token",
             wake_model="",
             wake_timeout=3,
@@ -953,7 +1007,7 @@ def test_voice_upload_resolves_latest_wake_session(monkeypatch):
             wake_force=True,
             wake_quiet_minutes=0,
             prompt_prefix="[Stack-chan语音输入] ",
-            wake_words=("小塔", "机器人"),
+            wake_words=("测试器", "机器人"),
             upload_token="secret-token-for-test",
             upload_rate_per_minute=12,
             upload_rate_window_seconds=60,
@@ -961,8 +1015,8 @@ def test_voice_upload_resolves_latest_wake_session(monkeypatch):
         )
     )
 
-    assert session_id == "117067d6-1111-2222-3333-444444444444"
-    assert resolved == [("latest", "起居室")]
+    assert session_id == "00000000-0000-4000-8000-000000000001"
+    assert resolved == [("latest", "示例会话")]
 
 
 def test_voice_upload_token_authorization():
@@ -1015,7 +1069,7 @@ def test_voice_upload_health_payload_omits_sensitive_runtime_details(tmp_path):
             max_bytes=1024,
             inbox_path=tmp_path / "voice_inbox.jsonl",
             wake_url="http://127.0.0.1:3200/wake",
-            wake_session_id="117067d6-1111-2222-3333-444444444444",
+            wake_session_id="00000000-0000-4000-8000-000000000001",
             wake_session_title="private room",
             wake_token="agent-token",
             wake_model="opus",
@@ -1025,7 +1079,7 @@ def test_voice_upload_health_payload_omits_sensitive_runtime_details(tmp_path):
             wake_force=True,
             wake_quiet_minutes=2,
             prompt_prefix="[前端语音输入] ",
-            wake_words=("小塔", "机器人"),
+            wake_words=("测试器", "机器人"),
             upload_token="secret-token-for-test",
             upload_rate_per_minute=12,
             upload_rate_window_seconds=60,
@@ -1067,7 +1121,12 @@ def test_voice_upload_token_required_for_non_loopback_bind(host, is_allowed_with
 
 def test_audio_server_disables_cache_and_blocks_parent_traversal(monkeypatch, tmp_path):
     monkeypatch.setattr(audio_server, "AUDIO_DIR", tmp_path)
-    (tmp_path / "hello.wav").write_bytes(b"hello")
+    name = f"tts_0_{'a' * 32}.wav"
+    (tmp_path / name).write_bytes(b"hello")
+    for private in ("rec_123.wav", "upload_123.wav", "voice_inbox.jsonl", "diag_example.pcm"):
+        (tmp_path / private).write_bytes(b"private")
+    link = f"tts_0_{'b' * 32}.wav"
+    (tmp_path / link).symlink_to(tmp_path / "rec_123.wav")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), audio_server.QuietHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1075,8 +1134,12 @@ def test_audio_server_disables_cache_and_blocks_parent_traversal(monkeypatch, tm
     base_url = f"http://127.0.0.1:{server.server_port}"
 
     try:
-        ok_response = requests.get(f"{base_url}/hello.wav", timeout=5)
-        blocked_response = requests.get(f"{base_url}/../secret.txt", timeout=5)
+        ok_response = requests.get(f"{base_url}/{name}", timeout=5)
+        assert ok_response.content == b"hello"
+        for path in ("/", "/../secret.txt", "/rec_123.wav", "/upload_123.wav", "/voice_inbox.jsonl",
+                     "/diag_example.pcm", f"/{link}"):
+            for method in ("GET", "HEAD"):
+                assert requests.request(method, base_url + path, timeout=5).status_code == 404
     finally:
         server.shutdown()
         thread.join(timeout=5)
@@ -1086,22 +1149,21 @@ def test_audio_server_disables_cache_and_blocks_parent_traversal(monkeypatch, tm
     assert ok_response.headers["Cache-Control"] == "no-store"
     assert ok_response.headers["Pragma"] == "no-cache"
     assert ok_response.headers["X-Content-Type-Options"] == "nosniff"
-    assert blocked_response.status_code == 404
 
 
 def test_voice_upload_wake_words_preserve_activation_name():
     matched, prompt_text, wake_word = stackchan_frontend_wake.match_wake_word(
-        "小塔，请看看窗外。",
-        ("小塔", "机器人"),
+        "测试器，请显示状态。",
+        ("测试器", "机器人"),
     )
 
     assert matched is True
-    assert prompt_text == "小塔，请看看窗外。"
-    assert wake_word == "小塔"
+    assert prompt_text == "测试器，请显示状态。"
+    assert wake_word == "测试器"
 
     matched, prompt_text, wake_word = stackchan_frontend_wake.match_wake_word(
         "机器人，帮我看看这段。",
-        ("小塔", "机器人"),
+        ("测试器", "机器人"),
     )
 
     assert matched is True
@@ -1111,22 +1173,22 @@ def test_voice_upload_wake_words_preserve_activation_name():
 
 def test_voice_upload_wake_words_allow_leading_fillers_and_repeated_first_sound():
     matched, prompt_text, wake_word = stackchan_frontend_wake.match_wake_word(
-        "好的，小小塔，晚安。",
-        ("小塔", "机器人"),
+        "好的，测测试器，测试完成。",
+        ("测试器", "机器人"),
     )
 
     assert matched is True
-    assert prompt_text == "好的，小小塔，晚安。"
-    assert wake_word == "小塔"
+    assert prompt_text == "好的，测测试器，测试完成。"
+    assert wake_word == "测试器"
 
     matched, prompt_text, wake_word = stackchan_frontend_wake.match_wake_word(
-        "嗯嗯，小塔，继续测试。",
-        ("小塔", "机器人"),
+        "嗯嗯，测试器，继续测试。",
+        ("测试器", "机器人"),
     )
 
     assert matched is True
-    assert prompt_text == "嗯嗯，小塔，继续测试。"
-    assert wake_word == "小塔"
+    assert prompt_text == "嗯嗯，测试器，继续测试。"
+    assert wake_word == "测试器"
 
 
 def test_voice_upload_wake_words_skip_frontend_without_activation(monkeypatch):
@@ -1136,15 +1198,15 @@ def test_voice_upload_wake_words_skip_frontend_without_activation(monkeypatch):
     monkeypatch.setattr(stackchan_frontend_wake.requests, "post", fake_post)
 
     result = stackchan_voice_upload_server.forward_to_frontend(
-        {"text": "这只是房间里的声音"},
+        {"text": "没有唤醒词的测试"},
         wake_url="http://127.0.0.1:3200/wake",
-        session_id="117067d6-1111-2222-3333-444444444444",
-        wake_words=("小塔", "机器人"),
+        session_id="00000000-0000-4000-8000-000000000001",
+        wake_words=("测试器", "机器人"),
     )
 
     assert result["ok"] is False
     assert result["skipped"] == "wake word not found"
-    assert result["wake_words"] == ["小塔", "机器人"]
+    assert result["wake_words"] == ["测试器", "机器人"]
     assert "wake_total" in result["timing_ms"]
 
 
@@ -1156,7 +1218,7 @@ def test_voice_upload_frontend_forwarding_posts_wake_request(monkeypatch):
         text = '{"ok":true}'
 
         def json(self):
-            return {"ok": True, "session_id": "117067d6-1111-2222-3333-444444444444"}
+            return {"ok": True, "session_id": "00000000-0000-4000-8000-000000000001"}
 
     def fake_post(url, json, headers, timeout):
         calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
@@ -1165,29 +1227,29 @@ def test_voice_upload_frontend_forwarding_posts_wake_request(monkeypatch):
     monkeypatch.setattr(stackchan_frontend_wake.requests, "post", fake_post)
 
     result = stackchan_voice_upload_server.forward_to_frontend(
-        {"text": " 小塔，听得到吗？ "},
+        {"text": " 测试器，听得到吗？ "},
         wake_url="http://127.0.0.1:3200/wake",
-        session_id="117067d6-1111-2222-3333-444444444444",
+        session_id="00000000-0000-4000-8000-000000000001",
         token="agent-token",
-        model="claude-opus-4-6[1m]",
+        model="example-model",
         timeout=3,
-        wake_words=("小塔", "机器人"),
+        wake_words=("测试器", "机器人"),
         source="voice_upload",
     )
 
     assert result["ok"] is True
-    assert result["wake_word"] == "小塔"
+    assert result["wake_word"] == "测试器"
     assert set(result["timing_ms"]) == {"wake_post", "wake_total"}
     assert calls == [
         {
             "url": "http://127.0.0.1:3200/wake",
             "json": {
-                "session_id": "117067d6-1111-2222-3333-444444444444",
-                "prompt": "[Stack-chan语音输入] 小塔，听得到吗？",
+                "session_id": "00000000-0000-4000-8000-000000000001",
+                "prompt": "[Stack-chan语音输入] 测试器，听得到吗？",
                 "force": True,
                 "quiet_minutes": 0,
                 "source": "voice_upload",
-                "model": "claude-opus-4-6[1m]",
+                "model": "example-model",
             },
             "headers": {
                 "Content-Type": "application/json",
@@ -1227,7 +1289,7 @@ def test_voice_upload_frontend_forwarding_retries_busy(monkeypatch):
     result = stackchan_voice_upload_server.forward_to_frontend(
         {"text": "稍等重试"},
         wake_url="http://127.0.0.1:3200/wake",
-        session_id="117067d6-1111-2222-3333-444444444444",
+        session_id="00000000-0000-4000-8000-000000000001",
         retries=1,
         retry_delay=0.1,
         source="voice_upload",
@@ -1244,9 +1306,9 @@ def test_voice_upload_frontend_forwarding_retries_busy(monkeypatch):
 
 def test_frontend_session_selects_latest_non_archived():
     sessions = [
-        {"id": "old", "title": "lab-room-3", "last": "2026-06-20T20:55:19.411Z"},
-        {"id": "archived-new", "title": "Test", "last": "2026-06-25T00:00:00Z", "archived": True},
-        {"id": "new", "title": "lab-room-4", "last": "2026-06-23T17:35:54.803Z"},
+        {"id": "old", "title": "example-beta", "last": "2000-01-01T00:00:00Z"},
+        {"id": "archived-new", "title": "Test", "last": "2000-01-03T00:00:00Z", "archived": True},
+        {"id": "new", "title": "example-alpha", "last": "2000-01-02T00:00:00Z"},
     ]
 
     selected = stackchan_frontend_session.select_session(sessions)
@@ -1257,15 +1319,15 @@ def test_frontend_session_selects_latest_non_archived():
 
 def test_frontend_session_selects_latest_by_title():
     sessions = [
-        {"id": "room4-old", "title": "lab-room-4", "last": "2026-06-21T00:00:00Z"},
-        {"id": "room3-new", "title": "lab-room-3", "last": "2026-06-23T00:00:00Z"},
-        {"id": "room4-new", "title": "lab-room-4 continued", "last": "2026-06-22T00:00:00Z"},
+        {"id": "alpha-old", "title": "example-alpha", "last": "2000-01-01T00:00:00Z"},
+        {"id": "beta-new", "title": "example-beta", "last": "2000-01-03T00:00:00Z"},
+        {"id": "alpha-new", "title": "example-alpha continued", "last": "2000-01-02T00:00:00Z"},
     ]
 
-    selected = stackchan_frontend_session.select_session(sessions, title="lab-room-4")
+    selected = stackchan_frontend_session.select_session(sessions, title="example-alpha")
 
     assert selected is not None
-    assert selected["id"] == "room4-new"
+    assert selected["id"] == "alpha-new"
 
 
 def test_load_sessions_missing_registry_raises_session_resolution_error(tmp_path):
@@ -1306,21 +1368,21 @@ def test_voice_inbox_appends_reads_formats_and_clears(tmp_path):
     inbox = tmp_path / "voice_inbox.jsonl"
     append_event(
         {
-            "timestamp": "2026-06-05T00:00:00+09:00",
-            "text": "小记，你好。",
+            "timestamp": "2000-01-01T00:00:00Z",
+            "text": "设备测试。",
             "duration": 3.2,
             "detected_language": "Chinese",
-            "wav_path": "/tmp/stackchan_audio/rec.wav",
+            "wav_path": str(tmp_path / "sample.wav"),
         },
         inbox,
     )
 
     events = read_events(path=inbox)
 
-    assert events[0]["text"] == "小记，你好。"
+    assert events[0]["text"] == "设备测试。"
     formatted = format_events(events)
-    assert "小记，你好。" in formatted
-    assert "/tmp/stackchan_audio/rec.wav" in formatted
+    assert "设备测试。" in formatted
+    assert str(tmp_path / "sample.wav") in formatted
 
     clear_events(inbox)
 
@@ -1609,6 +1671,7 @@ def test_post_pcm_stream_staged_segments_do_not_mark_audio_started(monkeypatch, 
         def __init__(self, payload=None, error=None):
             self._payload = payload or {}
             self._error = error
+            self.status_code = 500 if error else 200
             self.text = "{\"success\":false,\"error\":\"upload failed\"}"
 
         def raise_for_status(self):
@@ -1677,6 +1740,7 @@ def test_post_pcm_stream_rejects_oversized_payload_before_http_post(monkeypatch,
 
 def test_post_pcm_stream_raises_for_http_error(monkeypatch, tmp_path):
     class FakeResponse:
+        status_code = 409
         text = "{\"success\":false,\"error\":\"playback busy\"}"
 
         def raise_for_status(self):
@@ -2131,7 +2195,14 @@ def test_capture_ready_recording_does_not_consume_audio_when_not_ready(tmp_path)
     assert "No recording ready" in format_listen_result(result)
 
 
-def test_capture_ready_recording_writes_wav_and_transcribes(monkeypatch, tmp_path):
+def test_capture_ready_recording_writes_wav_and_transcribes(monkeypatch, tmp_path, request):
+    served = tmp_path / "served"
+    served.mkdir()
+    monkeypatch.setattr(audio_server, "AUDIO_DIR", served)
+    monkeypatch.setattr(audio_server.tempfile, "gettempdir", lambda: str(tmp_path))
+    audio_server._private_temp_dir.cache_clear()
+    request.addfinalizer(audio_server._private_temp_dir.cache_clear)
+
     class FakeClient:
         def audio_status(self):
             return {"ready": True, "mode": "mcp"}
@@ -2147,14 +2218,22 @@ def test_capture_ready_recording_writes_wav_and_transcribes(monkeypatch, tmp_pat
 
     monkeypatch.setattr(audio_processing, "transcribe_audio", fake_transcribe)
 
-    result = capture_ready_recording(stackchan_client_double(FakeClient()), make_config(), audio_dir=tmp_path)
+    result = capture_ready_recording(stackchan_client_double(FakeClient()), make_config())
 
     assert result["ready"] is True
     assert result["consumed"] is True
     assert result["audio_bytes"] == len(b"RIFF-test-wav")
     assert result["text"] == "你好，Stackchan"
     assert result["duration"] == 1.25
-    assert Path(result["wav_path"]).exists()
+    path = Path(result["wav_path"])
+    assert path.is_file() and not path.is_relative_to(served)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    uploaded = stackchan_voice_upload_server.save_uploaded_wav(b"sample")
+    assert uploaded.parent == path.parent and uploaded.stat().st_mode & 0o777 == 0o600
+    assert not list(served.iterdir())
+    with pytest.raises(ValueError, match="outside"):
+        stackchan_voice_upload_server.save_uploaded_wav(b"sample", served)
     assert "你好，Stackchan" in format_listen_result(result)
 
 
@@ -2232,6 +2311,13 @@ def test_playback_status_formats_runtime_diagnostics():
                 "gesture": "none",
                 "free_heap": 123456,
                 "free_psram": 654321,
+                "battery_source": "stackchan_bsp_ina226",
+                "battery_voltage_v": 4.05,
+                "battery_current_a": -0.08,
+                "battery_current_direction": "into_battery",
+                "battery_level_percent": None,
+                "battery_charging": None,
+                "battery_status_reason": "bsp_reading",
             }
 
     mcp = FakeFastMCP()
@@ -2242,6 +2328,88 @@ def test_playback_status_formats_runtime_diagnostics():
     assert "kind=pcm" in result
     assert "pcm_queue=2/98304B" in result
     assert "psram=654321" in result
+    assert "battery_voltage_v=4.05" in result
+    assert "battery_current_a=-0.08" in result
+    assert "battery_current_direction=into_battery" in result
+    assert "battery_level_percent=None" in result
+    assert "battery_charging=None" in result
+
+
+def test_power_status_reads_once_and_excludes_other_device_fields():
+    class FakeClient:
+        calls = 0
+
+        def playback_status(self, *, timeout=None):
+            self.calls += 1
+            assert timeout == make_config().http_probe_timeout
+            return {
+                "battery_source": "stackchan_bsp_ina226",
+                "battery_voltage_available": True,
+                "battery_voltage_v": 4.05,
+                "battery_current_a": -0.08,
+                "battery_current_direction": "into_battery",
+                "battery_level_percent": None,
+                "battery_charging": None,
+                "battery_status_reason": "bsp_reading",
+                "uptime_ms": 1234,
+                "esp_reset_reason_code": 1,
+                "udp_audio_token": "not-for-power-diagnostics",
+            }
+
+        def get_audio(self):
+            raise AssertionError("Power diagnostics must not consume a recording")
+
+    client = FakeClient()
+    mcp = FakeFastMCP()
+    register_tools(mcp, client, make_config(), lambda data, format: None)
+    result = json.loads(mcp.tools["stackchan_power_status"]())
+    assert client.calls == 1
+    assert result["telemetry_reported"] is True
+    assert result["battery_voltage_v"] == 4.05
+    assert result["battery_current_a"] == -0.08
+    assert result["battery_current_direction"] == "into_battery"
+    assert result["battery_level_percent"] is None
+    assert result["battery_charging"] is None
+    assert result["uptime_ms"] == 1234
+    assert isinstance(result["host_received_at_unix_ms"], int)
+    assert "udp_audio_token" not in result
+
+
+@pytest.mark.parametrize("payload", [{}, {"battery_voltage_available": False,
+                                        "battery_status_reason": "camera_owns_i2c"}])
+def test_power_status_missing_or_deferred_readings_remain_unknown(payload):
+    class FakeClient:
+        def playback_status(self, *, timeout=None):
+            return payload
+
+    mcp = FakeFastMCP()
+    register_tools(mcp, FakeClient(), make_config(), lambda data, format: None)
+    result = json.loads(mcp.tools["stackchan_power_status"]())
+    for key in ("battery_voltage_v", "battery_current_a", "battery_level_percent", "battery_charging"):
+        assert result[key] is None
+    assert result["telemetry_reported"] is ("battery_voltage_available" in payload)
+    assert result["battery_status_reason"] == payload.get(
+        "battery_status_reason", "firmware_telemetry_unavailable"
+    )
+
+
+@pytest.mark.parametrize("value", [
+    {"battery_status_reason": "PRIVATE", "battery_voltage_v": {"body": "PRIVATE"},
+     "wifi_power_save": ["PRIVATE"]},
+    requests.HTTPError("PRIVATE", response=None),
+    requests.RequestException("PRIVATE"),
+    ValueError("PRIVATE"),
+])
+def test_power_status_never_echoes_untrusted_text(value):
+    class Device:
+        def playback_status(self, **_kwargs):
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+    mcp = FakeFastMCP()
+    register_tools(mcp, Device(), make_config(), None)
+    assert "PRIVATE" not in mcp.tools["stackchan_power_status"]()
 
 
 @pytest.mark.parametrize("returncode,error_cls", [(28, requests.Timeout), (7, requests.ConnectionError)])
@@ -2265,7 +2433,7 @@ def test_curl_process_deadline_is_a_timeout(monkeypatch):
         curl_request("get", "http://192.0.2.20/audio/status", timeout=8)
 
 
-@pytest.mark.parametrize("tool_name", ["stackchan_status", "stackchan_playback_status", "stackchan_see", "stackchan_sense"])
+@pytest.mark.parametrize("tool_name", ["stackchan_status", "stackchan_playback_status", "stackchan_power_status", "stackchan_see", "stackchan_sense"])
 @pytest.mark.parametrize("error_cls", [requests.Timeout, requests.ConnectionError])
 def test_device_request_failure_does_not_assert_offline(tool_name, error_cls):
     class FakeClient:

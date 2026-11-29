@@ -30,6 +30,7 @@ template <typename T> T constrain(T value, T low, T high) {
 inline uint32_t testMillis = 10000;
 inline void (*testDelayHook)(uint32_t) = nullptr;
 inline uint32_t millis() { return testMillis; }
+inline uint32_t micros() { return testMillis * 1000; }
 inline void delay(uint32_t ms) { testMillis += ms; }
 inline void* ps_malloc(size_t size) { return malloc(size); }
 

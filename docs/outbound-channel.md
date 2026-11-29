@@ -15,11 +15,9 @@ current firmware; the phone upload service is a different path.
 4. Only `/stackchan/ws` is routed through the public reverse proxy. The local
    HTTP control API must not be added as an unrestricted public ingress.
 
-The rehearsal deployment uses the existing website's TLS terminator and a
-dedicated host-to-VPS SSH reverse forward bound to VPS loopback. Neither the
-old Cloudflare configuration nor a laptop forwards this channel. The relay
-and SSH forward have separate user LaunchAgents; neither replaces an existing
-service. Configure a 60-second proxy read timeout with 10-second device heartbeats.
+When placing a TLS reverse proxy in front of the relay, expose only the device
+WebSocket route. Bind the control side to loopback. A 60-second proxy read
+timeout accommodates the device's 10-second heartbeats.
 
 The existing direct transport remains the default. The travel script and its
 configuration are not changed by installing or testing this implementation.
@@ -51,16 +49,27 @@ corresponding environment variables without `_FILE`. Secret files belong outside
 the repository. Tokens are never put into URLs, JSON envelopes or diagnostics.
 
 - `GET /relay/status`: local-token authenticated channel health, with `online`,
-  `busy` and `last_seen_age`. This does not probe the device's LAN IP.
+  `busy`, `pending_path`, `booth_priority_reserved` and `last_seen_age`. Its
+  `diagnostics` object contains the pending/admission path and age, at most 128
+  metadata-only events, and the last disconnect. It records fixed stage/reason
+  labels, local request/connection IDs and numeric status/byte counts, never
+  bodies, query values, headers, credentials or media. It is memory-only and
+  resets on relay restart. This endpoint does not send a device request.
 - `/device/<path>`: local-token authenticated facade for supported device APIs.
-- `GET`: `/status`, `/env`, `/face`, `/snapshot`, `/audio/status`, `/playback/status`, `/audio`.
-- `POST`: `/mode`, `/face`, `/move`, `/home`, `/nod`, `/shake`, `/play/pcm`.
+- `GET`: `/status`, `/env`, `/face`, `/snapshot`, `/audio/status`, `/playback/status`, `/playback/diagnostics`, `/audio`, `/booth`.
+- `POST`: `/mode`, `/face`, `/move`, `/home`, `/nod`, `/shake`, `/play/pcm`, `/booth`.
 - `/play` URL pulling is not exposed here. `GET /audio` consumes a recording,
   exactly as on LAN; only the existing single-consumer voice bridge uses it.
   Health checks use `/audio/status` and never consume a recording.
 
 The relay reserves one slot before reading a request body. Concurrent requests
-get HTTP 409 and are not queued. An upload taking over five seconds gets 408;
+normally get HTTP 409 and are not queued. A camera GET opting in with
+`X-Stackchan-Wait-For-Idle: 1` may wait behind an active allowlisted GET read,
+with at most one waiter. New read polls cannot starve it. Waiting shares the
+original 20-second deadline and reserves capture time; it never replays a
+dispatched command, crosses a reconnect, or waits behind an action/PCM/photo.
+Capture-stop keeps priority. Cached status exposes `snapshot_waiting`.
+An upload taking over five seconds gets 408;
 if the body reconnects during upload, the command is not sent to the new
 connection. Offline requests get 503. A 20-second overall command deadline gives 504
 and closes the channel. A reconnect fails any old pending request. **No command
@@ -79,7 +88,7 @@ The firmware supplies its device-only bearer token in the upgrade's
 It then sends `{"type":"heartbeat"}` every ten seconds. After 35 seconds without
 a device message the relay closes the connection. Application JSON messages have
 an 8 KiB limit. Incoming PCM and JPEG replies have a 128 KiB limit, plus the
-36-byte header. Only `/audio` WAV replies can reach 512 KiB.
+36-byte header. Only `/audio` WAV replies can reach 1 MiB.
 
 Example command from relay to body:
 

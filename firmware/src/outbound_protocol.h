@@ -8,9 +8,9 @@ namespace outbound {
 
 constexpr size_t MAX_TEXT_BYTES = 8 * 1024;
 constexpr size_t MAX_BINARY_BYTES = 128 * 1024;
-// Response-only allowance for up to 8 seconds of 16 kHz mono recorded WAV.
+// Response-only allowance for 30 seconds of 16 kHz mono recorded WAV (960044 bytes).
 // Incoming PCM, receive frames, and JPEG responses keep the 128 KiB bound.
-constexpr size_t MAX_WAV_RESPONSE_BYTES = 512 * 1024;
+constexpr size_t MAX_WAV_RESPONSE_BYTES = 1024 * 1024;
 constexpr size_t ID_BYTES = 32;
 constexpr size_t BINARY_HEADER_BYTES = 4 + ID_BYTES;
 constexpr size_t MAX_FRAME_BYTES = MAX_BINARY_BYTES + BINARY_HEADER_BYTES;

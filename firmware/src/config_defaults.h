@@ -20,6 +20,9 @@
 #ifndef WIFI_PASSWORD_1
 #define WIFI_PASSWORD_1 "your-hotspot-password"
 #endif
+#ifndef STACKCHAN_WIFI_DISABLE_POWER_SAVE
+#define STACKCHAN_WIFI_DISABLE_POWER_SAVE 0
+#endif
 
 #ifndef SPEAKER_VOLUME
 #define SPEAKER_VOLUME 200
