@@ -22,7 +22,7 @@ handoff.
 | Firmware only | `cd firmware && pio run -e m5stack-cores3` | `make lint` and `make test` |
 | Firmware parser or utility code | `cd firmware && pio test -e native` | `cd firmware && pio run -e m5stack-cores3` |
 | HTTP contract shared by firmware and MCP | `uv run pytest` and `cd firmware && pio run -e m5stack-cores3` | `make lint` and `make test` |
-| Face assets under `firmware/data/` | `cd firmware && pio run -t uploadfs` before device use | Document filename/path changes |
+| Custom expressions | Follow [local GIF setup](README.md#custom-animated-expressions) | Keep commissioned or third-party art out of the public source and binaries |
 
 The GitHub Actions workflow runs the host Python checks plus firmware native
 tests, CoreS3 build, and high-severity `pio check`.

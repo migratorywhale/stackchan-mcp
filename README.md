@@ -11,6 +11,8 @@
 **[日本語]** AIにからだを与えよう。Stack-chanとMCPを繋いで、目・耳・声・皮膚感覚をAIに。  
 **[中文]** 给你的 AI 一具身体——Stack-chan MCP 让 AI 能看、能听、能说话、能感知环境。
 
+**关于表情素材：** 小克使用的 GIF 是我们家向画师单独约稿的作品。画师是创作者，我们按约稿约定使用；本版不提供这套图，也不将它作为开源素材授权。公开固件自带几何表情，开箱就能用。喜欢给自己的 Stack-chan 换张脸？见[自定义表情](#custom-animated-expressions)。
+
 An [MCP](https://modelcontextprotocol.io) bridge between Claude (or any MCP-compatible AI) and [Stack-chan](https://github.com/m5stack/StackChan), the open-source super-kawaii robot built on M5Stack CoreS3.
 
 Connect it once and any Claude window — the web chat at claude.ai, Claude Desktop, Claude Code CLI, Cursor, Windsurf, or ChatGPT — gets a face on your desk that can speak, listen, see, move, and feel the room.
@@ -21,7 +23,7 @@ Connect it once and any Claude window — the web chat at claude.ai, Claude Desk
 
 - **MCP-native architecture** — works in any MCP-compatible client: claude.ai web chat, Claude Desktop, Claude Code CLI, Cursor, Windsurf, ChatGPT. No custom app required.
 - **Voice conversation** — in CLI environments, speak naturally with your microphone. Stack-chan listens, transcribes via Groq Whisper, and replies through Fish Audio TTS. No typing needed.
-- **Customizable pixel-art expressions** — AnimatedGIF animation system replaces static images with looping 192x192 animated faces. 7 expressions included as a starting point — **replace them with your own pixel art** to give your companion its own personality. The default faces are ours; yours should be yours.
+- **Seven customizable expressions** — the public firmware draws its own geometric faces. Add your own looping GIFs to give your companion a different look.
 - **Independent environmental sensing** — SHT31 temperature/humidity + QMP6988 barometric pressure via the M5Stack ENV III Unit.
 - **Full MCP tool suite** — `see` / `listen` / `say` / `face` / `sense` / `move` / `nod` / `shake` / `status` / `health` — the complete action vocabulary of a physical presence.
 - **Voice wake-word loop** — background bridge polls Stack-chan's mic, forwards wake-word transcripts to the AI frontend, closes the loop without any keyboard interaction.
@@ -173,30 +175,38 @@ The complete Stack-chan unit (CoreS3 + PCB + servo) is available pre-assembled f
 
 ## Custom Animated Expressions
 
-Stack-chan ships with 7 looping animated expressions compiled into `firmware/src/gif_assets.h`. The AnimatedGIF renderer displays them at 192x192 pixels, centered on the 320x240 screen.
+The public firmware draws all seven expressions without external artwork.
+The commissioned illustrations used on our own device are not part of this
+distribution; see [artwork rights](THIRD_PARTY_NOTICES.md#face-artwork).
 
-| Expression | Description |
-|-----------|-------------|
-| `calm` | Default. Gentle crescent eyes, slow blink. |
-| `thinking` | Chin on hand, pondering gaze. |
-| `happy` | Closed eyes, whale-spout celebration. |
-| `sleepy` | Zzz bubbles drifting upward. |
-| `shy` | Blushing, averted gaze. |
-| `smug` | Half-lidded, cocky grin. |
-| `pouty` | Puffed cheeks, annoyed huff. |
+**换成自己的图 / Bring your own GIFs**
 
-To swap in your own expressions, add all seven source GIFs to `firmware/data/`
-using names such as `A_calm.gif` and `B_thinking.gif`, then regenerate the
-compiled header:
+1. 自制或取得相应授权的七张 GIF，建议画布为 192 × 192 像素。从仓库根目录创建 `firmware/private_faces/`，按下列文件名放入。 / Put seven GIFs you made or are licensed to use in `firmware/private_faces/`:
+
+   ```text
+   A_calm.gif      B_thinking.gif   C_happy.gif    D_sleepy.gif
+   E_shy.gif       F_smug.gif       G_pouty.gif
+   ```
+
+2. 在仓库根目录生成并核对本地头文件。 / Generate and verify the local header from the repository root:
 
 ```bash
 python3 scripts/generate_gif_assets.py
-cd firmware && pio run
+python3 scripts/generate_gif_assets.py --check
 ```
 
-Run `python3 scripts/generate_gif_assets.py --check` in asset-review workflows.
-The generator refuses partial or unknown expression sets and does not replace
-the existing header when validation fails.
+3. 编译并刷写自己的设备。 / Build and flash the **regular** firmware to your own device:
+
+```bash
+pio run -d firmware -e m5stack-cores3 -t upload
+```
+
+GIFs are compiled into the application; no `uploadfs` step is needed. The inputs and
+`firmware/src/gif_assets_local.h` are ignored by Git. A custom firmware binary
+contains your pictures, so share it only if you have permission to distribute them.
+To keep your GIFs locally but switch back to geometric faces, move the generated
+header outside `firmware/src/` and rebuild. The `m5stack-cores3-public` build
+always uses the geometric faces, even with a local header present.
 
 ---
 
