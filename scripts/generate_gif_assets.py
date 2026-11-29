@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate firmware/src/gif_assets.h from named GIF assets.
+"""Generate an optional, local-only firmware header from user-supplied GIFs.
 
 The script is intentionally conservative:
 - it requires the full expected expression set to be present;
@@ -14,6 +14,10 @@ import re
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+ROOT = Path(__file__).resolve().parents[1]
+PRIVATE_INPUT = Path("firmware/private_faces")
+LOCAL_HEADER = Path("firmware/src/gif_assets_local.h")
 
 EXPECTED_EXPRESSIONS = (
     "calm",
@@ -34,21 +38,21 @@ FILENAME_PATTERN = re.compile(r"^(?P<prefix>[^_]+)_(?P<expression>[a-z0-9]+)\.gi
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Generate firmware/src/gif_assets.h from GIF files in firmware/data/. "
+            "Generate a local face header for a custom build. The default firmware needs no GIFs. "
             "Expected filenames follow the pattern A_calm.gif, B_thinking.gif, etc."
         )
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path("firmware/data"),
-        help="Directory containing source GIF files (default: %(default)s).",
+        default=ROOT / PRIVATE_INPUT,
+        help=f"Source GIF directory (default: {PRIVATE_INPUT} in this checkout).",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("firmware/src/gif_assets.h"),
-        help="Header file to write (default: %(default)s).",
+        default=ROOT / LOCAL_HEADER,
+        help=f"Header file to write (default: {LOCAL_HEADER} in this checkout).",
     )
     parser.add_argument(
         "--check",
@@ -140,7 +144,10 @@ def write_atomic(path: Path, content: str) -> None:
 def main() -> int:
     args = parse_args()
     data_dir = args.data_dir.resolve()
-    output = args.output.resolve()
+    output = args.output.absolute()
+    if output.is_symlink():
+        print("error: refusing to use a symlink as the output header", file=sys.stderr)
+        return 1
 
     try:
         expression_files = find_expression_files(data_dir)

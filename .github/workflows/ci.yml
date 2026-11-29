@@ -74,11 +74,20 @@ jobs:
       - name: Run native firmware unit tests
         run: cd firmware && pio test -e native
 
+      - name: Check release tree for local face assets
+        run: python scripts/ci_security_audit.py --check-face-assets
+
       - name: Build CoreS3 firmware
         run: cd firmware && pio run -e m5stack-cores3
 
+      - name: Exercise geometric faces and optional GIF playback on a simulated display
+        run: python firmware/test/face_render_check/check.py
+
       - name: Run high-severity firmware static checks
         run: cd firmware && pio check -e m5stack-cores3 --severity=high --fail-on-defect=high
+
+      - name: Build redistributable firmware (public config and geometric faces)
+        run: cd firmware && pio run -e m5stack-cores3-public
 
       - name: Upload firmware artifact
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -86,7 +95,7 @@ jobs:
         with:
           name: m5stack-cores3-firmware
           path: |
-            firmware/.pio/build/m5stack-cores3/firmware.bin
-            firmware/.pio/build/m5stack-cores3/firmware.elf
+            firmware/.pio/build/m5stack-cores3-public/firmware.bin
+            firmware/.pio/build/m5stack-cores3-public/firmware.elf
           if-no-files-found: error
           retention-days: 7

@@ -8,7 +8,7 @@ Stack-chan voice avatar running on M5Stack CoreS3.
 - `firmware/` contains the Arduino/PlatformIO firmware for M5Stack CoreS3.
 - `mcp-server/` contains a Python MCP server that lets clients control
   Stack-chan over HTTP.
-- `faces/` and `firmware/data/` contain the PNG face assets used by the device.
+- Public firmware draws its own faces. Optional local GIFs in `firmware/private_faces/` and their generated header must remain untracked.
 - `start-http.sh` starts the MCP HTTP server. Public tunnel startup is opt-in
   with `STACKCHAN_ENABLE_PUBLIC_MCP_TUNNEL=1`.
 
@@ -56,7 +56,6 @@ Use PlatformIO from `firmware/` for builds and uploads:
 pio run
 pio run -t upload
 pio device monitor
-pio run -t uploadfs
 ```
 
 The expected serial device on this Mac is commonly `/dev/cu.usbmodem101`, but
@@ -142,8 +141,8 @@ recording.
 - Preserve PSRAM-aware allocation patterns for audio, face assets, and camera
   buffers.
 - When changing HTTP contracts, update both firmware and MCP server callers.
-- For face assets, keep filenames and SPIFFS paths aligned between
-  `firmware/data/` and `firmware/src/face_service.cpp`.
+- For local GIFs, follow the generator's expression names. Build public binaries
+  with `m5stack-cores3-public` to exclude local art.
 
 ## Commit Style
 

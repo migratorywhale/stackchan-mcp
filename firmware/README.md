@@ -55,7 +55,7 @@ pio device monitor
 ```
 
 表情アセットを差し替える場合は、LittleFS への `uploadfs` ではなく、
-`scripts/generate_gif_assets.py` で `gif_assets.h` を再生成します。
+`scripts/generate_gif_assets.py` でローカルの `gif_assets_local.h` を再生成し、通常版のファームウェアを書き込みます。
 
 ---
 
@@ -172,19 +172,18 @@ timing, camera behavior, or firmware upload.
 
 ## 😀 表情アセット
 
-現在の表情は `firmware/src/gif_assets.h` にコンパイル済みアセットとして含まれます。
-`firmware/data/` へ GIF を置いて `uploadfs` する旧方式ではありません。
+公開版は幾何学的な表情をコードで描画します。個人の端末用に依頼して描いていただいたイラストは、この配布物には含まれません。自作または利用許諾を得た GIF で差し替えられます。
 
 独自表情へ差し替える場合は、リポジトリルートから次を実行します。
 
 ```bash
 python3 scripts/generate_gif_assets.py
-cd firmware && pio run
+python3 scripts/generate_gif_assets.py --check
+pio run -d firmware -e m5stack-cores3 -t upload
 ```
 
-入力は `firmware/data/A_calm.gif`、`B_thinking.gif` など、7表情すべてが
-必要です。`--check` を指定すると、書き込まずに生成済みヘッダーとの一致を
-確認できます。
+入力先は `firmware/private_faces/` です。[7 種類のファイル名](../README.md#custom-animated-expressions)を確認してください。GIF と生成したヘッダーは Git の管理対象外です。
+`uploadfs` は不要です。公開ビルド `m5stack-cores3-public` はローカルの GIF を使用しません。
 
 ---
 

@@ -41,12 +41,16 @@ direct declarations in `firmware/platformio.ini`.
 
 ## Face artwork
 
-The face artwork in `faces/`, `firmware/data/`, and the compiled representation
-in `firmware/src/gif_assets.h` is distributed as part of this project under the
-repository MIT License. Maintainers must verify and record the authorship of
-new or replacement artwork before accepting it. Do not submit artwork copied
-from another project unless its license permits redistribution and its source
-and license are added to this file.
+The MIT license covers the project's geometric face renderer. It does not
+grant rights to the separately commissioned character illustrations used on
+our personal device. The artist created those illustrations; the family's
+rights to use them are governed by the commission agreement. This distribution
+does not include or offer a license to those illustrations, GIF frames, PNG
+previews, or compiled copies of them. Earlier versions described the artwork
+as MIT-licensed; this release corrects that statement.
+
+For your own device, [supply artwork you created or have permission to use](README.md#custom-animated-expressions).
+Sharing a binary with custom GIFs also distributes the artwork embedded in it.
 
 This notice is informational and is not a substitute for the license texts
 included with resolved dependencies or release artifacts.

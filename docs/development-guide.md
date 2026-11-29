@@ -8,10 +8,9 @@ push-based Stack-chan voice avatar in this repository.
 - `firmware/`: Arduino/PlatformIO firmware for M5Stack CoreS3.
 - `firmware/src/`: firmware services for HTTP control, microphone capture,
   playback, face display, servos, camera, Wi-Fi, notifications, and chat.
-- `firmware/data/`: SPIFFS face PNGs that are uploaded to the device.
+- `firmware/private_faces/`: optional local GIF inputs, ignored by Git.
 - `firmware/config.h.example`: safe template for local Wi-Fi, audio, and display
   settings.
-- `faces/`: source or companion face assets.
 - `mcp_server/server.py`: Python MCP server that exposes Stack-chan tools and
   talks to the device over HTTP.
 - `start-http.sh`: helper script that starts the MCP server in Streamable HTTP
@@ -42,8 +41,8 @@ Key files:
   WAV building, and API/MCP recording behavior.
 - `firmware/src/playback_service.cpp`: non-blocking audio download, speaker
   playback, and lip sync.
-- `firmware/src/face_service.cpp`: SPIFFS PNG face loading and expression
-  switching.
+- `firmware/src/face_service.cpp`: geometric face display, optional local GIF
+  rendering, and expression switching.
 - `firmware/src/servo_service.cpp`: SCServo yaw/pitch control and diagnostics.
 - `firmware/src/camera_service.cpp`: CoreS3 GC0308 camera capture and JPEG
   conversion.
@@ -59,11 +58,9 @@ cd firmware
 pio run
 pio run -t upload
 pio device monitor
-pio run -t uploadfs
 ```
 
-`uploadfs` is required after changing files under `firmware/data/`, including
-face PNG assets.
+Face changes are part of the application build, not the filesystem image.
 
 The current PlatformIO environment is `m5stack-cores3`:
 
@@ -121,7 +118,7 @@ Use this matrix when choosing what to run:
 | MCP tool behavior or guardrails | `make test-mcp` | `make lint` and `make test` |
 | Firmware only | `cd firmware && pio run` | `make lint` and `make test` |
 | HTTP contract shared by firmware and MCP | `uv run pytest` and `cd firmware && pio run` | `make lint` and `make test` |
-| Face assets under `firmware/data/` | `cd firmware && pio run -t uploadfs` before device use | Document any filename/path changes |
+| Local face GIFs | Regenerate the local header, then build `m5stack-cores3` | Keep source art and custom binaries out of public releases |
 
 The Python tooling is declared in `pyproject.toml`, locked by `uv.lock`, and
 can also be installed with `requirements-dev.txt` for environments that do not
@@ -620,26 +617,10 @@ calling live Stack-chan endpoints.
 
 ## Face Assets
 
-Face PNG paths are hard-coded in `firmware/src/face_service.cpp` and must match
-files under `firmware/data/`:
-
-- `/A_calm_320x240.png`
-- `/B_thinking_320x240.png`
-- `/C_happy_320x240.png`
-- `/D_sleepy_320x240.png`
-- `/E_shy_320x240.png`
-- `/F_smug_320x240.png`
-- `/G_pouty_320x240.png`
-
-After changing face assets, upload the SPIFFS image:
-
-```sh
-cd firmware
-pio run -t uploadfs
-```
-
-The face service mounts SPIFFS, preloads all face PNGs into PSRAM, and draws
-from memory for faster switching.
+The default faces are drawn by firmware; a clean checkout needs no artwork.
+To compile your own GIFs into a local build, follow [Custom Animated Expressions](../README.md#custom-animated-expressions).
+For redistribution, build `m5stack-cores3-public` to exclude both local configuration
+and local face artwork.
 
 ## Servo Notes
 

@@ -16,6 +16,8 @@ firmware compatibility scheme is introduced.
 
 ### Changed
 
+- Public firmware now draws seven geometric expressions instead of distributing
+  commissioned artwork. Local builds can still embed [your own GIFs](README.md#custom-animated-expressions).
 - Public examples no longer contain deployment-specific launchd identifiers or
   absolute user paths.
 - AnimatedGIF is pinned exactly for reproducible PlatformIO resolution.

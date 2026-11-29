@@ -29,6 +29,7 @@ test-firmware-cpp:
 
 build-firmware:
 	cd firmware && pio run -e m5stack-cores3
+	python3 firmware/test/face_render_check/check.py
 
 audit-security:
 	uv run python scripts/ci_security_audit.py

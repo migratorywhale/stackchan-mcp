@@ -31,6 +31,14 @@ firmware/src/config.h
 firmware/src/config.h.bak-*
 deploy/macos/*.plist
 
+# Private face inputs and generated headers, including retired artwork locations.
+/firmware/private_faces/
+/firmware/src/gif_assets_local.h
+/firmware/src/gif_assets.h
+/faces/
+/firmware/data/**/*.[pP][nN][gG]
+/firmware/data/**/*.[gG][iI][fF]
+
 # PlatformIO
 .pio/
 .pioenvs/

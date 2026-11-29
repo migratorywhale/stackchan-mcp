@@ -6,9 +6,9 @@ only, and only when the tag points at the current `origin/master` HEAD commit.
 
 ## Pre-release checklist
 
-1. Confirm that repository code, vendored code, and face artwork can be
-   distributed under the licenses recorded in `LICENSE` and
-   `THIRD_PARTY_NOTICES.md`.
+1. Confirm code and dependency notices in `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+   Run the repository security audit on the staged/tracked tree. Build distributable
+   firmware only from `m5stack-cores3-public`, which excludes local art and configuration.
 2. Move the relevant `CHANGELOG.md` entries from `Unreleased` into a dated
    release section.
 3. Run `make ci-local`.
@@ -16,7 +16,7 @@ only, and only when the tag points at the current `origin/master` HEAD commit.
    complete Git history, not only the checked-out tree.
 5. Inspect `cd firmware && pio pkg list` and record resolved direct and
    transitive dependency versions in the release notes. The release workflow
-   also publishes the resolved `pio pkg list -e m5stack-cores3` output as
+   also publishes the resolved `pio pkg list -e m5stack-cores3-public` output as
    `platformio-packages.txt`.
 6. Verify the firmware on the supported CoreS3 hardware without consuming a
    pending recording accidentally. Use `/audio/status`, not `GET /audio`, for

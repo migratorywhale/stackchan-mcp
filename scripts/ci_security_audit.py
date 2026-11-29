@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import configparser
 import ipaddress
 import re
@@ -11,6 +12,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+FACE_HEADERS = {"firmware/src/gif_assets.h", "firmware/src/gif_assets_local.h"}
 
 FORBIDDEN_TRACKED_FILES = {
     ".env",
@@ -69,13 +72,37 @@ PLACEHOLDER_VALUES = {
 }
 
 
-def main() -> int:
+def forbidden_face_path(path: Path) -> bool:
+    rel = relpath(path).casefold()
+    return (
+        rel in FACE_HEADERS
+        or rel in {"faces", "firmware/private_faces"}
+        or rel.startswith(("faces/", "firmware/private_faces/"))
+        or (rel.startswith("firmware/data/") and rel.endswith((".png", ".gif")))
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-face-assets", action="store_true",
+                        help="Check packaging paths before a public firmware build; read no assets.")
+    args = parser.parse_args(argv)
     errors: list[str] = []
     files = tracked_files()
+    private_paths = {path for path in files if forbidden_face_path(path)}
+    if private_paths:
+        errors.append(f"{len(private_paths)} local or retired face asset path(s) must not be tracked")
+    if args.check_face_assets:
+        # A reused worktree can contain an ignored header even if the index is clean.
+        if any((ROOT / name).exists() or (ROOT / name).is_symlink() for name in FACE_HEADERS):
+            errors.append("Remove local or retired generated face headers before a public build")
+        for error in errors:
+            print(error)
+        return int(bool(errors))
     check_required_public_files(files, errors)
 
     for path in files:
-        if path.name == "CLAUDE.md":
+        if path in private_paths or path.name == "CLAUDE.md":
             continue
         check_forbidden_path(path, errors)
         text = read_text(path)
