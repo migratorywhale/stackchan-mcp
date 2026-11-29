@@ -1,8 +1,10 @@
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
+from contextlib import ExitStack
 from functools import cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +48,10 @@ def save_recording(data: bytes, directory: Path, prefix: Literal["rec_", "upload
         return Path(f.name)
 
 
+def _open_speech_readonly(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+
 class QuietHandler(SimpleHTTPRequestHandler):
     # Abandoned sockets (firmware reboot / WiFi drop mid-download) self-terminate
     # instead of blocking a handler thread forever.
@@ -58,14 +64,33 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
     def send_head(self):
-        # Publish generated speech only, never recordings, inboxes, PCM or directory listings.
-        name = self.path.partition("?")[0]
-        if (not re.fullmatch(r"/tts_[0-9]{1,20}_[0-9a-f]{32}\.wav", name)
-                or (Path(self.directory) / name[1:]).is_symlink()
-                or not (Path(self.directory) / name[1:]).is_file()):
+        match = re.fullmatch(r"/tts_(0|[1-9][0-9]{0,19})_([0-9a-f]{32})\.wav", self.path.partition("?")[0])
+        if not match:
             self.send_error(404)
             return None
-        return super().send_head()
+        # Build a canonical filename from two numbers, never from a URL path.
+        filename = f"tts_{int(match[1])}_{int(match[2], 16):032x}.wav"
+        path = Path(self.directory) / filename
+        with ExitStack() as stack:
+            try:
+                before = path.lstat()
+                if not stat.S_ISREG(before.st_mode):
+                    raise FileNotFoundError
+                file = stack.enter_context(open(path, "rb", opener=_open_speech_readonly))
+                opened = os.fstat(file.fileno())
+                # Also protects platforms without O_NOFOLLOW. Stream this very handle.
+                if not before.st_ino or not os.path.samestat(before, opened):
+                    raise FileNotFoundError
+            except OSError:
+                self.send_error(404)
+                return None
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(opened.st_size))
+            self.send_header("Last-Modified", self.date_time_string(opened.st_mtime))
+            self.end_headers()
+            stack.pop_all()
+            return file
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")

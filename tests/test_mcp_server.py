@@ -1127,6 +1127,8 @@ def test_audio_server_disables_cache_and_blocks_parent_traversal(monkeypatch, tm
         (tmp_path / private).write_bytes(b"private")
     link = f"tts_0_{'b' * 32}.wav"
     (tmp_path / link).symlink_to(tmp_path / "rec_123.wav")
+    directory_name = f"tts_0_{'c' * 32}.wav"
+    (tmp_path / directory_name).mkdir()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), audio_server.QuietHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1136,10 +1138,15 @@ def test_audio_server_disables_cache_and_blocks_parent_traversal(monkeypatch, tm
     try:
         ok_response = requests.get(f"{base_url}/{name}", timeout=5)
         assert ok_response.content == b"hello"
+        head = requests.head(f"{base_url}/{name}?v=1", timeout=5)
+        assert (head.status_code, head.content, head.headers["Content-Length"]) == (200, b"", "5")
         for path in ("/", "/../secret.txt", "/rec_123.wav", "/upload_123.wav", "/voice_inbox.jsonl",
-                     "/diag_example.pcm", f"/{link}"):
+                     "/diag_example.pcm", f"/{link}", f"/{directory_name}"):
             for method in ("GET", "HEAD"):
                 assert requests.request(method, base_url + path, timeout=5).status_code == 404
+        monkeypatch.setattr(audio_server.os.path, "samestat", lambda *_: False)
+        changed = requests.get(f"{base_url}/{name}", timeout=5)
+        assert changed.status_code == 404 and b"hello" not in changed.content
     finally:
         server.shutdown()
         thread.join(timeout=5)
