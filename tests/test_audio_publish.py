@@ -29,12 +29,12 @@ def test_publish_wav_waits_for_one_file(monkeypatch, tmp_path):
         lambda command, **kwargs: calls.append((command, kwargs)) or FakeProcess(),
     )
 
-    publish_wav(wav_path, "macbook-isa:stackchan_audio", 12.5)
+    publish_wav(wav_path, "audio-host.example:stackchan_audio", 12.5)
 
     command, kwargs = calls[0]
     assert command[0] == "/usr/bin/rsync"
     assert command[1:3] == ["-a", "--timeout=13"]
-    assert command[-2:] == [str(wav_path), "macbook-isa:stackchan_audio/"]
+    assert command[-2:] == [str(wav_path), "audio-host.example:stackchan_audio/"]
     assert kwargs == {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -82,7 +82,7 @@ def test_publish_wav_retries_timeout_and_terminates_process_group(monkeypatch, t
     )
 
     with pytest.raises(RuntimeError, match=r"audio publish timed out after 2 attempts \(3s each\)"):
-        publish_wav(wav_path, "macbook-isa:stackchan_audio/", 3)
+        publish_wav(wav_path, "audio-host.example:stackchan_audio/", 3)
 
     assert len(processes) == 2
     assert ("killpg", 101, signal.SIGTERM) in calls
@@ -119,20 +119,20 @@ def test_publish_wav_succeeds_on_retry(monkeypatch, tmp_path):
     monkeypatch.setattr("mcp_server.audio_publish.os.killpg", lambda *_args: None)
     monkeypatch.setattr("mcp_server.audio_publish.time.sleep", lambda _delay: None)
 
-    publish_wav(wav_path, "macbook-isa:stackchan_audio/", 3)
+    publish_wav(wav_path, "audio-host.example:stackchan_audio/", 3)
 
     assert len(processes) == 2
 
 
 def test_audio_publish_config_is_optional_and_read_from_env(monkeypatch):
     monkeypatch.setattr("mcp_server.stackchan_config.load_dotenv", lambda path=None: None)
-    monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_TARGET", "macbook-isa:stackchan_audio/")
+    monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_TARGET", "audio-host.example:stackchan_audio/")
     monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_TIMEOUT_SEC", "17")
     monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_ATTEMPTS", "3")
 
     config = load_config()
 
-    assert config.audio_publish_target == "macbook-isa:stackchan_audio/"
+    assert config.audio_publish_target == "audio-host.example:stackchan_audio/"
     assert config.audio_publish_timeout == 17
     assert config.audio_publish_attempts == 3
 
@@ -166,7 +166,7 @@ def test_stackchan_say_publishes_before_play(monkeypatch, tmp_path):
 
     monkeypatch.setattr("mcp_server.stackchan_config.load_dotenv", lambda path=None: None)
     monkeypatch.setenv("STACKCHAN_AUDIO_MODE", "wav")
-    monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_TARGET", "macbook-isa:stackchan_audio/")
+    monkeypatch.setenv("STACKCHAN_AUDIO_PUBLISH_TARGET", "audio-host.example:stackchan_audio/")
     monkeypatch.setattr("mcp_server.mcp_tools.start_audio_server", lambda _port: None)
     monkeypatch.setattr("mcp_server.audio_processing.generate_tts", lambda *_args, **_kwargs: wav_path)
     monkeypatch.setattr("mcp_server.audio_processing.validate_playback_wav", lambda _path: None)

@@ -4,6 +4,7 @@
 #include <WebSocketsClient.h>
 #include <WiFi.h>
 #include <atomic>
+#include <esp_heap_caps.h>
 #include <mbedtls/x509_crt.h>
 #include <sys/time.h>
 #include <time.h>
@@ -11,8 +12,22 @@
 #include "config_loader.h"
 #include "firmware_command.h"
 #include "playback_service.h"
+#include "snapshot_tls_trace.h"
+#include <mbedtls/ssl.h>
+
+// Written by the patched WebSockets TLS binary send (scripts/websocket_limits.py)
+// on the network task, and read there right after sendBIN returns.
+uint32_t stackchanWsSendTrace[7] = {};
 
 namespace {
+
+// Indexes into stackchanWsSendTrace; keep in step with the build patch.
+enum SendTrace : uint8_t {
+    TRACE_STAGE, TRACE_ACCEPTED_BYTES, TRACE_FAILED_OFFSET, TRACE_FAILED_CHUNK,
+    TRACE_FAILED_WRITE_MS, TRACE_MAX_OK_WRITE_MS, TRACE_TCP_CONNECTED, TRACE_FIELDS
+};
+static_assert(TRACE_FIELDS == sizeof(stackchanWsSendTrace) / sizeof(stackchanWsSendTrace[0]),
+              "The send trace layout must match the WebSockets build patch");
 
 static_assert(WEBSOCKETS_MAX_DATA_SIZE == outbound::MAX_FRAME_BYTES,
               "The pinned WebSockets bounded-frame build patch must be applied");
@@ -28,6 +43,29 @@ static WebSocketsClient socket;
 static outbound::MessageBuffer fragments(ps_malloc);
 static uint32_t fragmentStartedMs = 0;
 static uint32_t lastHeartbeatMs = 0;
+static uint32_t lastLoopReturnMs = 0;
+
+struct SnapshotTransfer {
+    char id[outbound::ID_BYTES + 1] = {};
+    const char* result = nullptr;
+    size_t jpegBytes = 0;
+    uint32_t binaryWriteMs = 0;
+    uint32_t commandMs = 0;
+    uint32_t finishedUptimeMs = 0;
+    // Metadata about the local write only; never the image or how much the relay received.
+    size_t frameBytes = 0;
+    uint32_t headerWriteMs = 0;
+    uint32_t loopGapMs = 0;
+    uint32_t trace[TRACE_FIELDS] = {};
+    uint32_t largestInternalBlock = 0;
+    int8_t rssiBefore = 0;
+    int8_t rssiAfter = 0;
+    uint8_t wifiStatusAfter = 0;
+    bool binaryAttempted = false;
+    snapshot_tls::Failure tlsFailure{};
+};
+static SnapshotTransfer lastSnapshot;
+static portMUX_TYPE snapshotMux = portMUX_INITIALIZER_UNLOCKED;
 
 static int64_t utcNowMs() {
     timeval now;
@@ -133,8 +171,9 @@ static void onSocketEvent(WStype_t type, uint8_t* data, size_t size) {
     }
 }
 
-static bool sendResponse() {
-    if (!currentCommand()) return false;
+// A null result means the local socket accepted the reply, not that the relay received it.
+static const char* sendResponse(SnapshotTransfer& transfer) {
+    if (!currentCommand()) return "stale_before_header";
     JsonDocument response;
     response["id"] = command.info.id;
     response["status"] = command.status;
@@ -151,12 +190,34 @@ static bool sendResponse() {
             response["body"] = body;
         }
     }
-    if (response.overflowed() || measureJson(response) > outbound::MAX_TEXT_BYTES) return false;
+    if (response.overflowed() || measureJson(response) > outbound::MAX_TEXT_BYTES) return "invalid_header";
     String text;
     serializeJson(response, text);
-    if (!currentCommand() || !socket.sendTXT(text) || !currentCommand()) return false;
-    return !command.binaryFrame || socket.sendBIN(
-        command.binaryFrame, command.binarySize + outbound::BINARY_HEADER_BYTES);
+    if (!currentCommand()) return "stale_before_header";
+    const uint32_t headerStart = millis();
+    transfer.loopGapMs = headerStart - lastLoopReturnMs;
+    const bool jpeg = command.binaryFrame && command.contentType == "image/jpeg";
+    if (jpeg) snapshot_tls::begin();
+    const bool headerSent = socket.sendTXT(text);
+    if (jpeg) transfer.tlsFailure = snapshot_tls::finish();
+    transfer.headerWriteMs = millis() - headerStart;
+    if (!headerSent) return "header_write_failed";
+    if (!currentCommand()) return "stale_after_header";
+    if (!command.binaryFrame) return nullptr;
+    transfer.binaryAttempted = true;
+    transfer.frameBytes = command.binarySize + outbound::BINARY_HEADER_BYTES;
+    transfer.rssiBefore = WiFi.RSSI();
+    memset(stackchanWsSendTrace, 0, sizeof(stackchanWsSendTrace));
+    const uint32_t start = millis();
+    if (jpeg) snapshot_tls::begin();
+    const bool sent = socket.sendBIN(command.binaryFrame, transfer.frameBytes);
+    if (jpeg) transfer.tlsFailure = snapshot_tls::finish();
+    transfer.binaryWriteMs = millis() - start;
+    memcpy(transfer.trace, stackchanWsSendTrace, sizeof(transfer.trace));
+    transfer.rssiAfter = WiFi.RSSI();
+    transfer.wifiStatusAfter = WiFi.status();
+    transfer.largestInternalBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    return sent ? nullptr : "binary_write_failed";
 }
 
 static void outboundNetworkTask(void*) {
@@ -176,7 +237,20 @@ static void outboundNetworkTask(void*) {
         // the main loop owns RUNNING, including during a connection timeout.
         Phase state = phase.load();
         if (state == Phase::READY) {
-            if (connected.load() && command.generation == generation.load() && !sendResponse()) closeConnection();
+            const bool sameConnection = connected.load() && command.generation == generation.load();
+            SnapshotTransfer done;
+            const char* error = sameConnection ? sendResponse(done) : "connection_changed";
+            if (command.binaryFrame && command.contentType == "image/jpeg") {
+                memcpy(done.id, command.info.id, sizeof(done.id));
+                done.result = error ? error : "written_to_socket";
+                done.jpegBytes = command.binarySize;
+                done.finishedUptimeMs = millis();
+                done.commandMs = done.finishedUptimeMs - command.startedMs;
+                portENTER_CRITICAL(&snapshotMux);
+                lastSnapshot = done;
+                portEXIT_CRITICAL(&snapshotMux);
+            }
+            if (sameConnection && error) closeConnection();
             releaseSlot();
         } else if (state == Phase::RECEIVING && !connected.load()) {
             releaseSlot();
@@ -193,6 +267,7 @@ static void outboundNetworkTask(void*) {
             // Certificate validity needs a plausible clock. Never bypass TLS
             // verification when time sync or provisioning is unavailable.
             if (time(nullptr) >= 1704067200) socket.loop();
+            lastLoopReturnMs = millis();
         }
 
         state = phase.load();
@@ -254,4 +329,55 @@ void serviceOutboundCommands() {
 
 bool isOutboundGenerationCurrent(uint32_t commandGeneration) {
     return connected.load() && generation.load() == commandGeneration;
+}
+
+void appendLastSnapshotTransfer(JsonDocument& status) {
+    portENTER_CRITICAL(&snapshotMux);
+    const SnapshotTransfer copy = lastSnapshot;
+    portEXIT_CRITICAL(&snapshotMux);
+    if (!copy.result) return;
+    JsonObject item = status["last_snapshot_transfer"].to<JsonObject>();
+    item["request_id"] = String(copy.id);
+    item["result"] = copy.result;
+    item["jpeg_bytes"] = copy.jpegBytes;
+    item["binary_write_ms"] = copy.binaryWriteMs;
+    item["command_ms"] = copy.commandMs;
+    item["finished_uptime_ms"] = copy.finishedUptimeMs;
+    item["header_write_ms"] = copy.headerWriteMs;
+    if (copy.tlsFailure.senderCode < 0) {
+        item["tls_sender_code"] = copy.tlsFailure.senderCode;
+        if (copy.tlsFailure.sawTls) item["tls_write_code"] = copy.tlsFailure.tlsCode;
+        item["tls_write_kind"] = snapshot_tls::kind(copy.tlsFailure, MBEDTLS_ERR_SSL_WANT_READ,
+                                                     MBEDTLS_ERR_SSL_WANT_WRITE);
+    }
+    item["loop_gap_ms"] = copy.loopGapMs;
+    // Bytes the local TLS socket accepted; the relay may have received fewer.
+    // The patch sets stage 3 only on traced success; packed sends leave stage 0.
+    static const char* const stages[] = {nullptr, "frame_header", "payload", "none"};
+    const uint32_t stage = copy.trace[TRACE_STAGE];
+    const bool failed = stage == 1 || stage == 2;
+    const bool completedChunk = (stage == 3 && copy.frameBytes > 0) ||
+                                (stage == 2 && copy.trace[TRACE_FAILED_OFFSET] > 0);
+    const auto setCounter = [&](const char* key, bool valid, SendTrace field) {
+        if (valid) item[key] = copy.trace[field];
+        else item[key] = nullptr;
+    };
+    item["write_failed_stage"] = stage < 4 ? stages[stage] : nullptr;
+    setCounter("accepted_frame_bytes", failed || stage == 3, TRACE_ACCEPTED_BYTES);
+    setCounter("failed_offset", failed, TRACE_FAILED_OFFSET);
+    setCounter("failed_chunk_bytes", failed, TRACE_FAILED_CHUNK);
+    setCounter("failed_write_ms", failed, TRACE_FAILED_WRITE_MS);
+    setCounter("max_ok_write_ms", completedChunk, TRACE_MAX_OK_WRITE_MS);
+    const uint32_t tcpSample = copy.trace[TRACE_TCP_CONNECTED];
+    if (failed && (tcpSample == 1 || tcpSample == 2)) {
+        item["tcp_connected_after_failure"] = tcpSample == 1;
+    } else {
+        item["tcp_connected_after_failure"] = nullptr;
+    }
+    if (!copy.binaryAttempted) return;
+    item["frame_bytes"] = copy.frameBytes;
+    item["rssi_before"] = copy.rssiBefore;
+    item["rssi_after"] = copy.rssiAfter;
+    item["wifi_status_after"] = copy.wifiStatusAfter;
+    item["largest_internal_block"] = copy.largestInternalBlock;
 }

@@ -11,10 +11,42 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include "wifi_manager.h"
+#include "wifi_link_history.h"
 #include "config_loader.h"
 
 #define WIFI_CONNECT_TIMEOUT_MS  15000   // 每个网络的超时（ms）
 #define WIFI_RECONNECT_INTERVAL_MS 5000  // serviceWiFi() 重连间隔
+
+namespace {
+portMUX_TYPE linkMux = portMUX_INITIALIZER_UNLOCKED;
+wifi_link::History linkHistory;
+
+void observeStationEvent(arduino_event_t* event) {
+    wifi_link::Kind kind;
+    uint8_t reason = 0;
+    switch (event->event_id) {
+        case ARDUINO_EVENT_WIFI_STA_CONNECTED: kind = wifi_link::Kind::Associated; break;
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            kind = wifi_link::Kind::Disconnected;
+            reason = event->event_info.wifi_sta_disconnected.reason;
+            break;
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP: kind = wifi_link::Kind::GotIP; break;
+        case ARDUINO_EVENT_WIFI_STA_LOST_IP: kind = wifi_link::Kind::LostIP; break;
+        default: return;
+    }
+    const uint32_t ms = millis();
+    portENTER_CRITICAL(&linkMux);
+    linkHistory.events.push({ms, kind, reason});
+    portEXIT_CRITICAL(&linkMux);
+}
+}  // namespace
+
+void appendWiFiLinkDiagnostics(JsonDocument& doc) {
+    portENTER_CRITICAL(&linkMux);
+    const wifi_link::History copy = linkHistory;
+    portEXIT_CRITICAL(&linkMux);
+    copy.appendTo(doc);
+}
 
 // 内部：尝试连接一个 SSID，超时 WIFI_CONNECT_TIMEOUT_MS。
 // 返回 true = 连上。
@@ -37,7 +69,6 @@ static bool tryConnect(const char* ssid, const char* password) {
     Serial.printf("\n[WIFI] Connected: %s  IP: %s\n",
                   ssid, WiFi.localIP().toString().c_str());
     // 连网成功toast：屏幕短暂显示SSID+IP（约3秒），随后被脸覆盖。
-    // 出门/回国场景下让人一眼确认它上的是哪个网。
     M5.Display.fillScreen(TFT_BLACK);
     M5.Display.setTextColor(0x07E0);  // 绿色
     M5.Display.setTextSize(2);
@@ -49,7 +80,14 @@ static bool tryConnect(const char* ssid, const char* password) {
 
 bool connectWiFi() {
     Serial.println("\n[WIFI] Starting connection sequence");
+    static const wifi_event_id_t observer = WiFi.onEvent(observeStationEvent);
+    portENTER_CRITICAL(&linkMux);
+    linkHistory.observerRegistered = observer != 0;
+    portEXIT_CRITICAL(&linkMux);
     WiFi.mode(WIFI_STA);
+#if STACKCHAN_WIFI_DISABLE_POWER_SAVE
+    if (!WiFi.setSleep(false)) Serial.println("[WIFI] Could not disable station power saving");
+#endif
 
     // ── 1. NVS 保存的用户凭证（优先）────────────────────────────────────────
     {
@@ -116,5 +154,9 @@ void serviceWiFi() {
     lastReconnectMs = now;
 
     Serial.println("[WIFI] Disconnected. Reconnect requested.");
+    const uint32_t attemptMs = millis();
+    portENTER_CRITICAL(&linkMux);
+    linkHistory.manualAttempts.push(attemptMs);
+    portEXIT_CRITICAL(&linkMux);
     WiFi.reconnect();
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "types.h"
+#include "playback_diagnostics.h"
 
 void initPlayback();                 // setup()で呼ぶ
 void updatePlayback();
@@ -33,6 +34,12 @@ struct PlaybackStatus {
     bool micResumeRequested = false;
     unsigned long startedMs = 0;
     unsigned long deadlineMs = 0;
+    bool speakerVerified = false;
+    const char* speakerCheckError = "not_checked";
+    uint8_t speakerCheckRegister = 0;
+    uint16_t speakerCheckExpected = 0;
+    uint16_t speakerCheckActual = 0;
+    uint32_t speakerRejectedStarts = 0;
 };
 // OK/QUEUED/SPEAKER_FAILED consume pcmData; all other results leave it caller-owned.
 PcmPlaybackResult startPcmPlayback(uint8_t* pcmData, size_t pcmSize, const String& sessionId, bool finalSegment,
@@ -44,3 +51,6 @@ void clearQueuedPcmPlayback();
 void clearQueuedPcmSession(const String& sessionId, PcmOrigin origin, uint32_t generation = 0);
 void clearStaleOutboundPcm();
 PlaybackStatus getPlaybackStatus();
+// Cached data only, main-loop readers; never accesses read-clear registers.
+const playback_diagnostics::Ring& getPlaybackDiagnostics();
+uint64_t getPlaybackDiagnosticsBootId();

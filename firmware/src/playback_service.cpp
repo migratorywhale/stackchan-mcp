@@ -1,6 +1,7 @@
 #include <M5Unified.h>
 #include <math.h>
 #include <queue>
+#include <strings.h>
 #include "playback_service.h"
 #include "audio_download.h"
 #include "config_loader.h"
@@ -10,6 +11,77 @@
 #include "camera_service.h"
 #include "pcm_stream_service.h"
 #include "outbound_service.h"
+#include "speaker_guard.h"
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#include <esp_system.h>
+#include <rom/crc.h>
+#include <soc/i2s_struct.h>
+#endif
+
+namespace pd = playback_diagnostics;
+static pd::Ring s_playbackDiagnostics;
+static uint64_t s_diagnosticsBootId = 0;
+static char s_downloadCorrelation[pd::kCorrelationIdCapacity] = {};
+static pd::CompletionReason s_completionReason = pd::CompletionReason::Completed;
+
+// Same CRC-32/ISO-HDLC as zlib on the host, over PCM bytes (not the WAV header).
+static uint32_t playbackPcmCrc(const uint8_t* data, size_t size) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    return crc32_le(0, data, size);
+#else
+    uint32_t crc = UINT32_MAX;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+#endif
+}
+
+static void rememberDownloadCorrelation(const char* url) {
+    s_downloadCorrelation[0] = 0;
+    const size_t prefix = strncasecmp(url, "https://", 8) == 0 ? 8 :
+                          strncasecmp(url, "http://", 7) == 0 ? 7 : 0;
+    if (!prefix) return;
+    const char* authority = url + prefix;
+    const char* path = authority + strcspn(authority, "/?#");
+    if (path == authority || *path != '/') return;
+    const char* start = path + 1;
+    const char* end = start + strcspn(start, "?#");
+    for (const char* p = start; p < end; ++p) if (*p == '/') start = p + 1;
+    pd::copyCorrelation(s_downloadCorrelation, pd::Kind::Wav, start, end - start);
+}
+
+static pd::Reading<uint16_t> readAmplifierRegister(uint8_t reg) {
+    uint8_t bytes[2] = {};
+    const bool valid = M5.In_I2C.readRegister(0x36, reg, bytes, sizeof(bytes), 400000);
+    return {valid, valid ? static_cast<uint16_t>((static_cast<uint16_t>(bytes[0]) << 8) | bytes[1])
+                         : static_cast<uint16_t>(0)};
+}
+
+// Caller already owns the audio gate. SYSINT is read-clear: only these bounded
+// lifecycle samples read it, never an HTTP status request.
+static void capturePlaybackSample(pd::Phase phase, uint32_t timestamp = millis()) {
+    if (!s_playbackDiagnostics.active()) return;
+    const uint32_t before = micros();
+    pd::Readings readings;
+    if (M5.Speaker.isRunning() && !isCameraSessionActive()) {
+        readings.sysst = readAmplifierRegister(0x01);
+        readings.sysint = readAmplifierRegister(0x02);
+        readings.vdd = readAmplifierRegister(0x12);
+        readings.temperature = readAmplifierRegister(0x13);
+        readings.pvdd = readAmplifierRegister(0x14);
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+        readings.tx.txConf = {true, I2S1.tx_conf.val};
+        readings.tx.txConf1 = {true, I2S1.tx_conf1.val};
+        readings.tx.txClkmConf = {true, I2S1.tx_clkm_conf.val};
+        readings.tx.txClkmDivConf = {true, I2S1.tx_clkm_div_conf.val};
+        readings.tx.txTdmCtrl = {true, I2S1.tx_tdm_ctrl.val};
+#endif
+    }
+    s_playbackDiagnostics.addSample(phase, timestamp, readings, micros() - before);
+}
 
 struct PlaybackRuntimeState {
     size_t lipSyncOffset = 0;
@@ -35,6 +107,8 @@ static unsigned long s_playbackStartMs = 0;
 static bool s_micResumeRequested = false;
 static String s_lastPlayedVoiceId = "";
 static uint32_t s_nextAudioSequence = 0;
+static SpeakerRegisterCheck s_speakerCheck;
+static uint32_t s_speakerRejectedStarts = 0;
 
 #define LIPSYNC_INTERVAL_MS   50
 #define LIPSYNC_CHUNK_SAMPLES 1024
@@ -216,7 +290,46 @@ static void releaseCurrentPlaybackBuffer() {
     s_currentAudioSize = 0;
 }
 
+static void beginPlaybackDiagnostic(pd::Kind kind, const char* correlationId) {
+    pd::StartInfo info;
+    info.kind = kind;
+    info.correlationId = correlationId;
+    info.expectedPcmBytes = s_playbackState.pcmSize;
+    info.sampleRate = s_playbackState.sampleRate;
+    const uint64_t bytesPerSecond = static_cast<uint64_t>(info.sampleRate) * s_playbackState.bytesPerFrame;
+    info.expectedDurationMs = bytesPerSecond ? static_cast<uint64_t>(info.expectedPcmBytes) * 1000 / bytesPerSecond : 0;
+    const uint32_t before = micros();
+    info.crcBefore = {true, playbackPcmCrc(s_currentAudioData + s_playbackState.pcmOffset, s_playbackState.pcmSize)};
+    info.crcBeforeCostUs = {true, micros() - before};
+    s_playbackDiagnostics.begin(info, millis());
+    s_completionReason = pd::CompletionReason::Completed;
+}
+
+static void finishPlaybackDiagnostic(pd::CompletionReason reason) {
+    if (!s_playbackDiagnostics.active()) return;
+    pd::Reading<uint32_t> crc;
+    const uint32_t before = micros();
+    if (s_currentAudioData && s_playbackState.pcmOffset <= s_currentAudioSize &&
+        s_playbackState.pcmSize <= s_currentAudioSize - s_playbackState.pcmOffset) {
+        crc = {true, playbackPcmCrc(s_currentAudioData + s_playbackState.pcmOffset, s_playbackState.pcmSize)};
+    }
+    s_playbackDiagnostics.finish(reason, millis(), crc, {crc.valid, micros() - before});
+}
+
+static void rejectSpeakerStartup(const char* error) {
+    s_speakerCheck.ok = false;
+    s_speakerCheck.error = error;
+    ++s_speakerRejectedStarts;
+    // begin() enables the amplifier before I2S setup, even on a failed start.
+    capturePlaybackSample(pd::Phase::BeforeEnd);
+    M5.Speaker.end();
+    s_lastSpeakerEndMs = millis();
+    finishPlaybackDiagnostic(strcmp(error, "speaker_begin") == 0 ? pd::CompletionReason::SpeakerBeginFailed :
+        strcmp(error, "play_raw") == 0 ? pd::CompletionReason::PlayRejected : pd::CompletionReason::SpeakerCheckFailed);
+}
+
 static bool prepareSpeakerPlayback() {
+    s_speakerCheck = {};
     if (M5.Mic.isRunning()) {
         M5.Mic.end();
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -230,20 +343,37 @@ static bool prepareSpeakerPlayback() {
     if (!M5.Speaker.isRunning()) {
         if (!M5.Speaker.begin()) {
             Serial.println("[PLAY] Speaker.begin failed");
+            rejectSpeakerStartup("speaker_begin");
             return false;
         }
     }
+    capturePlaybackSample(pd::Phase::AfterBegin);
     M5.Speaker.setVolume(SPEAKER_VOLUME);
+    s_speakerCheck = checkSpeakerRegisters(M5.Speaker.config().sample_rate,
+        [](uint8_t reg, uint16_t& value) -> bool {
+            uint8_t bytes[2] = {};
+            if (!M5.In_I2C.readRegister(0x36, reg, bytes, sizeof(bytes), 400000)) return false;
+            value = (static_cast<uint16_t>(bytes[0]) << 8) | bytes[1];
+            return true;
+        });
+    if (!s_speakerCheck.ok) {
+        Serial.printf("[PLAY] Speaker verification failed: %s reg=0x%02x expected=0x%04x actual=0x%04x\n",
+                      s_speakerCheck.error, s_speakerCheck.reg, s_speakerCheck.expected, s_speakerCheck.actual);
+        rejectSpeakerStartup(s_speakerCheck.error);
+        return false;
+    }
     return M5.Speaker.isRunning();
 }
 
 static bool endSpeakerPlayback() {
     if (audioGateEnter("speaker-end", 500)) {
+        capturePlaybackSample(pd::Phase::BeforeEnd);
         if (M5.Speaker.isRunning()) {
             M5.Speaker.end();
             s_lastSpeakerEndMs = millis();
             vTaskDelay(pdMS_TO_TICKS(50));
         }
+        finishPlaybackDiagnostic(s_completionReason);
         audioGateLeave("speaker-end");
         return true;
     } else {
@@ -286,6 +416,10 @@ static void downloadTask(void* arg) {
 //  初期化（setup()から呼ぶ）
 // ════════════════════════════════════════
 void initPlayback() {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    s_diagnosticsBootId = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    s_playbackDiagnostics.setBootMarker({true, s_diagnosticsBootId});
+#endif
     s_downloadQueue = xQueueCreate(4, sizeof(char) * MAX_URL_LEN);
     s_downloadCompleteQueue = xQueueCreate(1, sizeof(DownloadedAudio));
     if (!s_downloadQueue || !s_downloadCompleteQueue) {
@@ -338,13 +472,14 @@ static bool startPlayback(const AudioTask& task) {
     char url[MAX_URL_LEN];
     task.voice_url.toCharArray(url, MAX_URL_LEN);
     if (xQueueSend(s_downloadQueue, url, 0) != pdTRUE) {
-        Serial.printf("[PLAY] Download queue full; dropped: %s\n", url);
+        Serial.println("[PLAY] Download queue full");
         return false;
     }
     s_downloadInFlight = true;
+    rememberDownloadCorrelation(task.voice_url.length() < sizeof(url) ? url : "");
     s_downloadStartedMs = millis();
     setFaceExpression(FACE_THINKING);
-    Serial.printf("[PLAY] Queued for download: %s\n", url);
+    Serial.println("[PLAY] Queued for download");
     return true;
 }
 
@@ -368,6 +503,7 @@ static bool startDownloadedWavPlayback(uint8_t* wavData, size_t wavSize) {
     s_playbackState.pcmSize = wavInfo.dataSize;
     s_playbackState.sampleRate = wavInfo.sampleRate;
     s_playbackState.bytesPerFrame = (wavInfo.channels * wavInfo.bitsPerSample) / 8;
+    beginPlaybackDiagnostic(pd::Kind::Wav, s_downloadCorrelation);
 
     // 再生時間 + 2秒のデッドライン
     const float bytes_per_sec = (float)s_playbackState.sampleRate * (float)s_playbackState.bytesPerFrame;
@@ -376,6 +512,7 @@ static bool startDownloadedWavPlayback(uint8_t* wavData, size_t wavSize) {
 
     if (!audioGateEnter("wav-play", 1000)) {
         Serial.println("[PLAY] Audio gate busy; dropped WAV playback");
+        finishPlaybackDiagnostic(pd::CompletionReason::Error);
         releaseCurrentPlaybackBuffer();
         setFaceExpression(FACE_IDLE);
         return false;
@@ -390,6 +527,7 @@ static bool startDownloadedWavPlayback(uint8_t* wavData, size_t wavSize) {
         return false;
     }
     Serial.println("[PLAY] Mic stopped");
+    capturePlaybackSample(pd::Phase::PrePlay);
     bool ok = M5.Speaker.playRaw(
         (const int16_t*)(s_currentAudioData + s_playbackState.pcmOffset),
         s_playbackState.pcmSize / sizeof(int16_t),
@@ -401,6 +539,7 @@ static bool startDownloadedWavPlayback(uint8_t* wavData, size_t wavSize) {
     );
     if (!ok) {
         Serial.println("[PLAY] Speaker rejected WAV playRaw");
+        rejectSpeakerStartup("play_raw");
         releaseCurrentPlaybackBuffer();
         setFaceExpression(FACE_IDLE);
         audioGateLeave("wav-play");
@@ -485,6 +624,7 @@ PcmPlaybackResult startPcmPlayback(uint8_t* pcmData, size_t pcmSize, const Strin
     s_playbackState.pcmSize = pcmSize;
     s_playbackState.sampleRate = PCM_SAMPLE_RATE;
     s_playbackState.bytesPerFrame = PCM_BYTES_PER_SAMPLE;
+    beginPlaybackDiagnostic(pd::Kind::Pcm, sessionId.c_str());
 
     const float bytes_per_sec = (float)PCM_SAMPLE_RATE * (float)PCM_BYTES_PER_SAMPLE;
     s_playbackDeadlineMs = millis() +
@@ -492,6 +632,7 @@ PcmPlaybackResult startPcmPlayback(uint8_t* pcmData, size_t pcmSize, const Strin
 
     if (!audioGateEnter("pcm-play", 1000)) {
         Serial.println("[PCM] Audio gate busy; dropped PCM playback");
+        finishPlaybackDiagnostic(pd::CompletionReason::Error);
         free(s_currentAudioData);
         s_currentAudioData = nullptr;
         s_currentAudioSize = 0;
@@ -515,15 +656,18 @@ PcmPlaybackResult startPcmPlayback(uint8_t* pcmData, size_t pcmSize, const Strin
     // Mic shutdown and speaker setup above can wait. Re-check the lease at the
     // actual start boundary, not only when the segment was accepted/queued.
     if (!pcmGenerationCurrent(origin, generation)) {
-        releaseCurrentPlaybackBuffer();
-        s_playbackState.pcmSize = 0;
+        capturePlaybackSample(pd::Phase::BeforeEnd);
         M5.Speaker.end();
         s_lastSpeakerEndMs = millis();
+        finishPlaybackDiagnostic(pd::CompletionReason::Cancelled);
+        releaseCurrentPlaybackBuffer();
+        s_playbackState.pcmSize = 0;
         s_micResumeRequested = true;
         setFaceExpression(FACE_IDLE);
         audioGateLeave("pcm-play");
         return PCM_PLAYBACK_SPEAKER_FAILED;
     }
+    capturePlaybackSample(pd::Phase::PrePlay);
     bool ok = M5.Speaker.playRaw((const int16_t*)s_currentAudioData,
                                  s_currentAudioSize / sizeof(int16_t),
                                  PCM_SAMPLE_RATE,
@@ -533,6 +677,7 @@ PcmPlaybackResult startPcmPlayback(uint8_t* pcmData, size_t pcmSize, const Strin
                                  true);
     if (!ok) {
         Serial.println("[PCM] Speaker rejected playRaw");
+        rejectSpeakerStartup("play_raw");
         free(s_currentAudioData);
         s_currentAudioData = nullptr;
         s_currentAudioSize = 0;
@@ -695,8 +840,17 @@ PlaybackStatus getPlaybackStatus() {
     status.micResumeRequested = s_micResumeRequested;
     status.startedMs = s_playbackStartMs;
     status.deadlineMs = s_playbackDeadlineMs;
+    status.speakerVerified = s_speakerCheck.ok;
+    status.speakerCheckError = s_speakerCheck.error;
+    status.speakerCheckRegister = s_speakerCheck.reg;
+    status.speakerCheckExpected = s_speakerCheck.expected;
+    status.speakerCheckActual = s_speakerCheck.actual;
+    status.speakerRejectedStarts = s_speakerRejectedStarts;
     return status;
 }
+
+const pd::Ring& getPlaybackDiagnostics() { return s_playbackDiagnostics; }
+uint64_t getPlaybackDiagnosticsBootId() { return s_diagnosticsBootId; }
 
 // ════════════════════════════════════════
 //  再生完了後の次キュー処理
@@ -762,7 +916,7 @@ bool enqueueAudioTask(const AudioTask& task) {
     queuedTask.sequence = s_nextAudioSequence++;
     if (s_isPlaying || s_downloadInFlight || isPcmStreamActive()) {
         if (s_audioQueue.size() >= MAX_AUDIO_QUEUE_DEPTH) {
-            Serial.printf("[PLAY] Audio queue full; dropped: %s\n", queuedTask.voice_url.c_str());
+            Serial.println("[PLAY] Audio queue full");
             return false;
         }
         s_audioQueue.push(queuedTask);
@@ -804,11 +958,23 @@ void updatePlayback() {
 
     updateLipSync();
 
+    if (s_isPlaying) {
+        if (!M5.Speaker.isPlaying()) s_playbackDiagnostics.markSpeakerReportedDone(millis());
+        pd::Phase phase;
+        const uint32_t sampledAt = millis();
+        if (s_playbackDiagnostics.nextSamplePhase(sampledAt, phase) && !isCameraSessionActive() &&
+            audioGateEnter("play-diagnostics", 0)) {
+            capturePlaybackSample(phase, sampledAt);
+            audioGateLeave("play-diagnostics");
+        }
+    }
+
     if (s_isPlaying &&
         (millis() - s_playbackStartMs > 1000) &&
         (!M5.Speaker.isPlaying() ||
          (s_playbackDeadlineMs != 0 && millis() > s_playbackDeadlineMs))) {
         if (s_playbackDeadlineMs != 0 && millis() > s_playbackDeadlineMs) {
+            s_completionReason = pd::CompletionReason::Timeout;
             Serial.println("[PLAY] Playback timeout -> force stop");
             if (audioGateEnter("play-stop", 200)) {
                 M5.Speaker.stop();

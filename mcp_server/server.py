@@ -16,7 +16,8 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .audio_server import start_audio_server
+from . import playback_diagnostics
+from .audio_server import AUDIO_DIR, start_audio_server
 from .mcp_tools import register_tools
 from .stackchan_client import StackchanClient
 from .stackchan_config import StackchanConfig, config_summary, load_config
@@ -69,6 +70,7 @@ def create_mcp(
     port: int = 8002,
 ):
     client = StackchanClient(config)
+    playback_diagnostics.ring.path = playback_diagnostics.snapshot_path(AUDIO_DIR)
     mcp = FastMCP("stackchan", host=host, port=port) if http_mode else FastMCP("stackchan")
     register_tools(mcp, client, config, Image)
     return mcp

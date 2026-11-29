@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -9,12 +11,14 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from mcp_server.outbound_relay import (
+    HEADER_SIZE,
     MAX_AUDIO_REPLY,
     MAX_BINARY,
     Peer,
     Relay,
     RelaySettings,
     create_app,
+    main,
 )
 
 DEVICE = "device-test-secret-0123456789"
@@ -84,25 +88,29 @@ def test_command_and_busy_are_not_queued(client):
         assert not client.get("/relay/status", headers=HEADERS).json()["busy"]
 
 
-@pytest.mark.parametrize("enabled", [None, True, False])
+@pytest.mark.parametrize("policy", [None, True, False, "normal", "muted", "touch_only"])
 @pytest.mark.parametrize("status", [200, 503])
-def test_booth_allowlist_preserves_method_body_and_device_status(client, enabled, status):
-    method = "GET" if enabled is None else "POST"
-    body = {} if enabled is None else {"enabled": enabled}
+def test_booth_allowlist_preserves_method_body_and_device_status(client, policy, status):
+    method = "GET" if policy is None else "POST"
+    body = {} if policy is None else ({"mode": policy} if isinstance(policy, str) else {"enabled": policy})
+    mode = policy if isinstance(policy, str) else ("normal" if policy is False else "muted")
     result_body = {
         "success": status == 200,
-        "booth_mode": enabled is not False,
+        "booth_mode": mode != "normal",
         "persisted": status == 200,
-        "capture_allowed": enabled is False,
+        "capture_allowed": mode != "muted",
         "mic_running": False,
     }
+    if isinstance(policy, str):
+        result_body.update(input_mode=mode, continuous_capture_allowed=mode == "normal",
+                           touch_capture_allowed=mode != "muted")
     if status != 200:
         result_body["error"] = "transition incomplete"
     with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
         ready(client, ws)
         with ThreadPoolExecutor() as pool:
             future = pool.submit(client.request, method, "/device/booth", headers=HEADERS,
-                                 **({"json": body} if enabled is not None else {}))
+                                 **({"json": body} if policy is not None else {}))
             command = ws.receive_json()
             assert command["method"] == method
             assert command["path"] == "/booth"
@@ -121,6 +129,24 @@ def test_booth_allowlist_keeps_auth_and_exact_paths(client):
         assert client.request(method, "/device/booth", headers=DEVICE_HEADERS).status_code == 401
         assert client.request(method, "/device/booth", headers=HEADERS).status_code == 503
         assert client.request(method, "/device/booth/toggle", headers=HEADERS).status_code == 404
+
+
+def test_playback_diagnostics_cached_read_route(client):
+    assert client.get("/device/playback/diagnostics").status_code == 401
+    assert client.post("/device/playback/diagnostics", headers=HEADERS).status_code == 404
+    with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
+        ready(client, ws)
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(client.get, "/device/playback/diagnostics?sequence=12", headers=HEADERS)
+            command = ws.receive_json()
+            assert command["method"] == "GET"
+            assert command["path"] == "/playback/diagnostics"
+            assert command["query"] == {"sequence": "12"}
+            body = {"found": False, "oldest_sequence": 20, "latest_sequence": 35, "record": None}
+            ws.send_json({"id": command["id"], "status": 404, "body": body})
+            result = future.result(timeout=2)
+            assert result.status_code == 404
+            assert result.json() == body
 
 
 def test_pcm_and_jpeg_round_trip(client):
@@ -149,6 +175,8 @@ def test_pcm_and_jpeg_round_trip(client):
 
 @pytest.mark.parametrize("path,content_type,size,accepted", [
     ("/audio", "audio/wav", 256044, True),
+    ("/audio", "audio/wav", 960044, True),
+    ("/audio", "audio/wav", MAX_AUDIO_REPLY, True),
     ("/audio", "audio/wav", MAX_AUDIO_REPLY + 1, False),
     ("/snapshot", "image/jpeg", MAX_BINARY + 1, False),
     ("/snapshot", "audio/wav", 100, False),
@@ -170,6 +198,43 @@ def test_binary_response_route_and_size(client, path, content_type, size, accept
                 assert response.headers["content-type"] == content_type
             else:
                 assert future.result(timeout=2).status_code == 503
+
+
+def test_thirty_second_wav_is_returned_as_one_unchanged_response(client):
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x04" * (16000 * 30))
+    data = audio.getvalue()
+    assert len(data) == 960044
+    assert MAX_AUDIO_REPLY == 1024 * 1024
+    with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
+        ready(client, ws)
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(client.get, "/device/audio", headers=HEADERS)
+            command = ws.receive_json()
+            ws.send_json({"id": command["id"], "status": 200,
+                          "binary_size": len(data), "content_type": "audio/wav"})
+            ws.send_bytes(b"SCB1" + command["id"].encode() + data)
+            response = future.result(timeout=2)
+            assert response.status_code == 200
+            assert response.content == data
+            assert response.headers["content-type"] == "audio/wav"
+            with wave.open(io.BytesIO(response.content), "rb") as wav:
+                assert wav.getnframes() / wav.getframerate() == 30
+
+
+def test_builtin_websocket_limit_includes_full_wav_cap_and_envelope(monkeypatch):
+    settings = RelaySettings(DEVICE, CONTROL)
+    monkeypatch.setattr(RelaySettings, "from_env", lambda: settings)
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: calls.append(kwargs))
+    main()
+    assert calls[0]["ws_max_size"] == MAX_AUDIO_REPLY + HEADER_SIZE == 1048612
+    assert calls[0]["ws_max_queue"] == 2
+    assert calls[0]["ws_per_message_deflate"] is False
 
 
 def test_timeout_drops_connection_and_never_replays(client):
@@ -306,13 +371,14 @@ def wait_for_booth_reservation(client):
 
 
 @pytest.mark.parametrize("path", ["/audio/status", "/audio"])
-def test_booth_enable_waits_for_complete_reply_then_precedes_new_polling(client, path):
+@pytest.mark.parametrize("body", [{"enabled": True}, {"mode": "muted"}])
+def test_booth_enable_waits_for_complete_reply_then_precedes_new_polling(client, path, body):
     with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
         ready(client, ws)
         with ThreadPoolExecutor() as pool:
             first = pool.submit(client.get, "/device" + path, headers=HEADERS)
             active = ws.receive_json()
-            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json={"enabled": True})
+            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json=body)
             status = wait_for_booth_reservation(client)
             assert status["pending_path"] == path
             assert status["busy"]
@@ -334,7 +400,7 @@ def test_booth_enable_waits_for_complete_reply_then_precedes_new_polling(client,
                 assert first.result(timeout=1).status_code == 200
             command = ws.receive_json()
             assert command["path"] == "/booth"
-            assert command["body"] == {"enabled": True}
+            assert command["body"] == body
             assert command["id"] != active["id"]
             ws.send_json({"id": command["id"], "status": 200, "body": {"success": True}})
             assert booth.result(timeout=1).status_code == 200
@@ -344,7 +410,11 @@ def test_booth_enable_waits_for_complete_reply_then_precedes_new_polling(client,
 
 
 @pytest.mark.parametrize("body", [{"enabled": False}, {"enabled": 1}, {"enabled": "true"},
-                                  {"enabled": True, "extra": 1}, {}])
+                                  {"enabled": True, "extra": 1}, {},
+                                  {"mode": "normal"}, {"mode": "touch_only"},
+                                  {"mode": "muted", "enabled": True},
+                                  {"mode": "muted", "extra": 1}, {"mode": "MUTED"},
+                                  {"mode": True}, {"mode": None}])
 def test_only_exact_enable_receives_priority(client, body):
     with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
         ready(client, ws)
@@ -360,7 +430,10 @@ def test_only_exact_enable_receives_priority(client, body):
 
 
 @pytest.mark.parametrize("body", [{"enabled": False}, {"enabled": 1}, {"enabled": "true"},
-                                  {"enabled": True, "extra": 1}, {}])
+                                  {"enabled": True, "extra": 1}, {},
+                                  {"mode": "normal"}, {"mode": "touch_only"},
+                                  {"mode": "muted", "enabled": True},
+                                  {"mode": "muted", "extra": 1}])
 def test_nonpriority_booth_arriving_busy_cannot_dispatch_after_slow_upload(body):
     async def run():
         relay = Relay(RelaySettings(DEVICE, CONTROL))
@@ -384,7 +457,8 @@ def test_nonpriority_booth_arriving_busy_cannot_dispatch_after_slow_upload(body)
     asyncio.run(run())
 
 
-def test_booth_priority_finishes_active_pcm_frame_but_rejects_later_segments(client):
+@pytest.mark.parametrize("body", [{"enabled": True}, {"mode": "muted"}])
+def test_booth_priority_finishes_active_pcm_frame_but_rejects_later_segments(client, body):
     with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as ws:
         ready(client, ws)
         with ThreadPoolExecutor() as pool:
@@ -393,7 +467,7 @@ def test_booth_priority_finishes_active_pcm_frame_but_rejects_later_segments(cli
                                 headers={**HEADERS, "Content-Type": "audio/x-raw"}, content=pcm)
             active = ws.receive_json()
             assert ws.receive_bytes() == b"SCB1" + active["id"].encode() + pcm
-            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json={"enabled": True})
+            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json=body)
             assert wait_for_booth_reservation(client)["pending_path"] == "/play/pcm"
             ws.send_json({"id": active["id"], "status": 200, "body": {"queued": True}})
             assert first.result(timeout=1).status_code == 200
@@ -408,13 +482,14 @@ def test_booth_priority_finishes_active_pcm_frame_but_rejects_later_segments(cli
         assert not client.get("/relay/status", headers=HEADERS).json()["busy"]
 
 
-def test_booth_reservation_is_not_carried_to_reconnected_device(client):
+@pytest.mark.parametrize("body", [{"enabled": True}, {"mode": "muted"}])
+def test_booth_reservation_is_not_carried_to_reconnected_device(client, body):
     with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as old:
         ready(client, old)
         with ThreadPoolExecutor() as pool:
             first = pool.submit(client.get, "/device/audio/status", headers=HEADERS)
             old.receive_json()
-            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json={"enabled": True})
+            booth = pool.submit(client.post, "/device/booth", headers=HEADERS, json=body)
             wait_for_booth_reservation(client)
             with client.websocket_connect("/stackchan/ws", headers=DEVICE_HEADERS) as new:
                 ready(client, new)

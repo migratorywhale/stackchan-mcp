@@ -1,9 +1,11 @@
 import json
 import logging
+import math
 import os
 import shutil
 import time
-from typing import Any
+from contextlib import suppress
+from typing import Any, cast
 
 import requests
 from pydantic import StrictBool
@@ -13,12 +15,15 @@ from .audio_publish import publish_wav
 from .audio_server import AUDIO_DIR, audio_url, start_audio_server
 from .face_tracking import signal_face_tracking
 from .listening import capture_ready_recording, format_listen_result
+from .playback_diagnostics import diagnose_utterance, playback_attempt
 from .stackchan_client import (
+    InputMode,
     PcmPlaybackError,
     StackchanClient,
     post_pcm_stream,
     post_pcm_tcp_stream,
     post_pcm_udp_stream,
+    validate_input_policy,
 )
 from .stackchan_config import VALID_FACES, StackchanConfig, config_summary, env_float
 from .telemetry import emit_event, new_request_id
@@ -26,28 +31,67 @@ from .voice_inbox import clear_events, format_events, read_events
 
 logger = logging.getLogger(__name__)
 
+# Non-null schema rejects FastMCP's "null" string coercion; omission alone uses
+# the unvalidated None default. Legacy enabled=null still queries.
+_UNSET_INPUT_MODE = cast(InputMode, None)
 
-def _booth_mode_report(enabled: bool | None, status: Any, error: str | None = None) -> str:
+
+def _booth_mode_report(
+    enabled: bool | None, status: Any, error: str | None = None, *, mode: InputMode | None = None,
+) -> str:
     fields = ("success", "booth_mode", "persisted", "capture_allowed", "mic_running")
+    policy_fields = ("input_mode", "continuous_capture_allowed", "touch_capture_allowed")
+    if isinstance(status, dict):
+        # Preserve diagnostic fields, not arbitrary bodies or exception text from a peer.
+        safe = {key: status[key] if type(status[key]) is bool else None
+                for key in (*fields, *policy_fields[1:]) if key in status}
+        if "input_mode" in status:
+            value = status["input_mode"]
+            safe["input_mode"] = value if value in ("normal", "muted", "touch_only") else None
+        status = safe
+    else:
+        status = None
     problems = []
+    requested = mode if mode is not None else enabled
     valid = isinstance(status, dict) and all(type(status.get(key)) is bool for key in fields)
+    has_policy = isinstance(status, dict) and any(key in status for key in policy_fields)
+    if mode is not None or has_policy:
+        policy_valid = (
+            isinstance(status, dict)
+            and status.get("input_mode") in ("normal", "muted", "touch_only")
+            and all(type(status.get(key)) is bool for key in policy_fields[1:])
+        )
+        if not policy_valid:
+            problems.append("Firmware did not confirm complete input_mode support; matching firmware is required")
+        valid = valid and policy_valid
     if error:
         problems.append(error)
     if not valid or status.get("success") is not True:
         problems.append("Device did not return a complete successful boolean outing status")
     else:
-        if enabled is not None and status["booth_mode"] is not enabled:
+        actual_mode = status["input_mode"] if has_policy else ("muted" if status["booth_mode"] else "normal")
+        expected_mode = mode if mode is not None else (
+            "muted" if enabled else "normal"
+        )
+        if requested is not None and actual_mode != expected_mode:
             problems.append("Reported outing mode does not match the requested state")
         if not status["persisted"]:
             problems.append("Persistence across reboot is not confirmed")
-        if status["booth_mode"] and (status["capture_allowed"] or status["mic_running"]):
+        if status["booth_mode"] is not (actual_mode != "normal"):
+            problems.append("booth_mode does not match input_mode")
+        if actual_mode == "muted" and (status["capture_allowed"] or status["mic_running"]):
             problems.append("Device microphone capture is not confirmed blocked")
-        if not status["booth_mode"] and not status["capture_allowed"]:
+        if actual_mode != "muted" and not status["capture_allowed"]:
             problems.append("Normal microphone capture is not confirmed allowed")
+        if has_policy:
+            if status["continuous_capture_allowed"] is not (actual_mode == "normal"):
+                problems.append("Continuous capture permission does not match input_mode")
+            if status["touch_capture_allowed"] is not (actual_mode != "muted"):
+                problems.append("Touch capture permission does not match input_mode")
     report = {
         "success": not problems,
-        "operation": "query" if enabled is None else "set",
-        "requested": enabled,
+        "operation": "query" if requested is None else "set",
+        "requested": requested,
         "outcome": "confirmed" if not problems else ("partial" if valid else "unknown"),
         "status": status,
     }
@@ -55,14 +99,14 @@ def _booth_mode_report(enabled: bool | None, status: Any, error: str | None = No
         report["error"] = "; ".join(problems)
         report["note"] = (
             "State may have changed or only partially applied. Query to verify; no write was retried."
-            if enabled is not None else "Current durable outing state is unconfirmed."
+            if requested is not None else "Current durable outing state is unconfirmed."
         )
     return json.dumps(report, ensure_ascii=False)
 
 
 def can_stream_pcm(config: StackchanConfig) -> bool:
     return (
-        config.audio_mode != "wav"
+        config.audio_mode in {"auto", "pcm"}
         and (
             (config.tts_engine == "fish-audio" and bool(config.fish_audio_key))
             or (config.tts_engine == "elevenlabs" and bool(
@@ -119,12 +163,66 @@ def check_audio_dir() -> dict[str, object]:
     }
 
 
+_DEVICE_ERROR_REASONS = frozenset({
+    "Device channel busy; command was not queued",
+    "Device outbound channel is offline",
+    "Device disconnected; command was not retried",
+    "Device reconnected; command was not retried",
+    "Device changed while waiting; booth command was not sent",
+    "Device changed while waiting; snapshot command was not sent",
+    "Snapshot admission deadline elapsed; command was not sent",
+    "Snapshot caller disconnected; command was not sent",
+    "Snapshot yielded to capture-stop; command was not sent",
+    "Snapshot yielded to an action; command was not sent",
+    "Device changed during upload; command was not sent",
+    "Channel write failed; completion unknown, not retried",
+    "Command timed out; completion unknown, not retried",
+    "response allocation failed",
+    "binary response too large",
+    "capture failed",
+    "invalid command response",
+})
+
+
 def format_device_request_error(exc: requests.RequestException) -> str:
     if isinstance(exc, requests.Timeout):
         return "Stack-chan request timed out; it may be busy or the link may be slow. Availability unconfirmed."
     if isinstance(exc, requests.ConnectionError):
         return "Stack-chan is unreachable from MCP right now (connection failed). Availability unconfirmed."
-    return f"Device request failed: {exc}"
+    response = exc.response
+    if isinstance(exc, requests.HTTPError) and response is not None:
+        body = None
+        if response.content and len(response.content) <= 4096:
+            with suppress(ValueError, RecursionError):
+                body = response.json()
+        reason = body.get("error") if isinstance(body, dict) else None
+        # Display only known protocol reasons, never arbitrary response content.
+        if isinstance(reason, str) and reason in _DEVICE_ERROR_REASONS:
+            return f"Device request failed: HTTP {response.status_code}: {reason}"
+        return f"Device request failed: HTTP {response.status_code}"
+    return "Device request failed; availability unconfirmed."
+
+
+def _power_fields(status: dict) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    for key, allowed in (
+        ("battery_source", ("stackchan_bsp_ina226",)),
+        ("battery_current_direction", ("into_battery", "out_of_battery", "zero_or_unavailable", "unknown")),
+        ("battery_status_reason", ("camera_owns_i2c", "no_valid_voltage", "bsp_reading")),
+    ):
+        value = status.get(key)
+        report[key] = value if value in allowed else None
+    for key in ("battery_voltage_available", "battery_charging", "wifi_connected"):
+        value = status.get(key)
+        report[key] = value if type(value) is bool else None
+    for key in ("battery_voltage_v", "battery_current_a", "battery_level_percent", "uptime_ms",
+                "esp_reset_reason_code", "wifi_rssi_dbm"):
+        value = status.get(key)
+        valid = type(value) is int or (isinstance(value, float) and math.isfinite(value))
+        report[key] = value if valid else None
+    sleep = status.get("wifi_power_save")
+    report["wifi_power_save"] = sleep if type(sleep) in (int, bool) and sleep in (0, 1, 2) else None
+    return report
 
 
 def build_health_report(client: Any, config: StackchanConfig) -> dict[str, object]:
@@ -178,6 +276,7 @@ def _probe_direct_device(client: Any, config: StackchanConfig, device: dict[str,
     device["all_checks_ok"] = "audio_status" in device and "playback_status" in device
 
 
+@diagnose_utterance
 def post_preferred_pcm_stream(
     client: StackchanClient, text: str, lang: str, config: StackchanConfig
 ) -> dict:
@@ -222,6 +321,7 @@ def post_preferred_pcm_stream(
 
 def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
     @mcp.tool()
+    @diagnose_utterance
     def stackchan_say(text: str, lang: str = "zh") -> str:
         request_id = new_request_id()
         say_started = time.perf_counter()
@@ -230,6 +330,11 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
             lang=lang,
             text_len=len(text),
         )
+        if config.audio_mode == "paused":
+            return (
+                "Speech paused for audio troubleshooting; nothing was synthesized or sent. "
+                "Do not retry through another playback route. Continue in text until playback is restored."
+            )
         if config.transport == "direct":
             signal_face_tracking(
                 "stackchan_say",
@@ -358,7 +463,13 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
                 logger.warning("Could not read playback status before /play: %s", exc)
 
             t0 = time.perf_counter()
-            result = client.play(audio_url(config.mac_ip, config.audio_serve_port, wav_path.name))
+            voice_url = audio_url(config.mac_ip, config.audio_serve_port, wav_path.name)
+            with playback_attempt("wav") as diagnostic:
+                diagnostic.inspect_wav(wav_path, voice_url)
+                diagnostic.submitting()
+                result = client.play(voice_url)
+                if result.get("success"):
+                    diagnostic.result = "accepted"
             wav_timing["play_post"] = timing_ms(t0)
 
             if result.get("success"):
@@ -438,7 +549,7 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
     def stackchan_listen(lang: str = "zh") -> str:
         audit_tool_call("stackchan_listen", lang=lang)
         try:
-            result = capture_ready_recording(client, config, lang=lang, audio_dir=AUDIO_DIR)
+            result = capture_ready_recording(client, config, lang=lang)
             return format_listen_result(result)
         except Exception as exc:
             return f"❌ Error: {exc}"
@@ -532,7 +643,9 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
                 status = client.relay_status(timeout=config.http_probe_timeout)
                 return (
                     f"Stack-chan relay online={status.get('online', False)} "
-                    f"busy={status.get('busy', False)} last_seen_age={status.get('last_seen_age')}"
+                    f"busy={status.get('busy', False)} last_seen_age={status.get('last_seen_age')} "
+                    f"pending_path={status.get('pending_path')} "
+                    f"booth_priority_reserved={status.get('booth_priority_reserved', False)}"
                 )
             status = client.audio_status(timeout=config.http_probe_timeout)
             return f"✅ Stack-chan online at {config.stackchan_ip} | Mode: {status.get('mode', '?')} | Recording ready: {status.get('ready', '?')}"
@@ -542,36 +655,44 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
             return f"❌ Error: {exc}"
 
     @mcp.tool(title="出门模式")
-    def stackchan_booth_mode(enabled: StrictBool | None = None) -> str:
-        """Query outing mode (出门模式) when omitted/null; set it with a JSON boolean.
+    def stackchan_booth_mode(
+        enabled: StrictBool | None = None, mode: InputMode = _UNSET_INPUT_MODE,
+    ) -> str:
+        """Query outing mode (出门模式) with no arguments; set enabled OR mode.
 
         The legacy tool name stays stackchan_booth_mode for existing callers.
-        Never toggles implicitly or retries writes. Outing mode persists across reboot,
-        blocks ALL device microphone capture, and clears pending local recording.
-        Touch gives visual feedback only. The speaker still works and the camera is
-        unchanged; the phone supplies input. Disabling resumes normal device capture.
+        enabled=true means muted; enabled=false means normal. mode accepts normal,
+        muted, or touch_only, mutually exclusive with enabled. Never toggles implicitly or retries writes.
+        The policy persists across reboot. Muted blocks ALL device microphone capture
+        and clears pending local recording; touch gives visual feedback only, and the
+        phone supplies input. In touch_only the hardware mic is OFF while idle;
+        deliberate touch starts one usual bounded recording, then the mic turns OFF.
+        No ambient/VAD/wake capture is allowed in touch_only. The speaker still works
+        and the camera is unchanged. Normal resumes normal device capture.
+        Explicit mode writes require firmware reporting the new input_mode contract.
         Already-downloaded audio cannot be recalled. Check success and all reported
         status fields: a failed/partial/unknown result does not confirm privacy or
         persistence. After an uncertain write, query before deciding what to do next.
         """
-        if enabled is not None and type(enabled) is not bool:
-            raise ValueError("enabled must be a JSON boolean or null (query)")
-        audit_tool_call("stackchan_booth_mode", enabled=enabled)
+        validate_input_policy(enabled, mode)
+        audit_tool_call("stackchan_booth_mode", enabled=enabled, mode=mode)
         try:
-            status = client.get_booth_mode() if enabled is None else client.set_booth_mode(enabled)
-            return _booth_mode_report(enabled, status)
+            if mode is not None:
+                status = client.set_booth_mode(mode=mode)
+            else:
+                status = client.get_booth_mode() if enabled is None else client.set_booth_mode(enabled)
+            return _booth_mode_report(enabled, status, mode=mode)
         except requests.HTTPError as exc:
             status = None
-            detail = str(exc)
-            if exc.response is not None:
-                detail = f"HTTP {exc.response.status_code}: {detail}"
-                try:
+            detail = format_device_request_error(exc)
+            if exc.response is not None and exc.response.content and len(exc.response.content) <= 4096:
+                with suppress(ValueError, RecursionError):
                     status = exc.response.json()
-                except ValueError:
-                    detail += f"; body={exc.response.text[:500]}"
-            return _booth_mode_report(enabled, status, detail)
-        except Exception as exc:
-            return _booth_mode_report(enabled, None, f"Request failed: {exc}")
+            return _booth_mode_report(enabled, status, detail, mode=mode)
+        except requests.RequestException as exc:
+            return _booth_mode_report(enabled, None, format_device_request_error(exc), mode=mode)
+        except Exception:
+            return _booth_mode_report(enabled, None, "Device returned an invalid outing response", mode=mode)
 
     @mcp.tool()
     def stackchan_health() -> str:
@@ -590,6 +711,7 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
         audit_tool_call("stackchan_playback_status")
         try:
             status = client.playback_status(timeout=config.http_probe_timeout)
+            power = _power_fields(status)
             return (
                 "Playback "
                 f"kind={status.get('kind', '?')} "
@@ -602,12 +724,41 @@ def register_tools(mcp, client: Any, config: StackchanConfig, image_cls):
                 f"mic={status.get('mic_state', '?')} "
                 f"gesture={status.get('gesture', '?')} "
                 f"heap={status.get('free_heap', '?')} "
-                f"psram={status.get('free_psram', '?')}"
+                f"psram={status.get('free_psram', '?')} "
+                f"battery_source={power['battery_source']} "
+                f"battery_voltage_v={power['battery_voltage_v']} "
+                f"battery_current_a={power['battery_current_a']} "
+                f"battery_current_direction={power['battery_current_direction']} "
+                f"battery_level_percent={power['battery_level_percent']} "
+                f"battery_charging={power['battery_charging']} "
+                f"battery_status_reason={power['battery_status_reason']}"
             )
         except requests.RequestException as exc:
             return format_device_request_error(exc)
         except Exception as exc:
             return f"❌ Error: {exc}"
+
+    @mcp.tool()
+    def stackchan_power_status() -> str:
+        """Read voltage/current diagnostics once without consuming audio or changing power.
+
+        Percentage and direct charger state can be null. BSP current is positive
+        out of the battery and negative into it; this is not the CoreS3 PMIC API.
+        No automatic polling or retry is performed.
+        """
+        audit_tool_call("stackchan_power_status")
+        try:
+            status = client.playback_status(timeout=config.http_probe_timeout)
+            report = _power_fields(status)
+            report["telemetry_reported"] = report["battery_voltage_available"] is not None
+            report["host_received_at_unix_ms"] = int(time.time() * 1000)
+            if not report["telemetry_reported"]:
+                report["battery_status_reason"] = "firmware_telemetry_unavailable"
+            return json.dumps(report, ensure_ascii=False, allow_nan=False)
+        except requests.RequestException as exc:
+            return format_device_request_error(exc)
+        except Exception:
+            return "Power status unavailable: invalid device response."
 
     @mcp.tool()
     def stackchan_sense() -> str:

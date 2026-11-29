@@ -213,8 +213,8 @@ static void* countedAllocation(size_t size) {
 }
 
 static void test_full_recording_copy_owns_payload() {
-    // Eight seconds of 16 kHz mono s16le plus the WAV header.
-    std::vector<uint8_t> recording(256044, 0x5a);
+    // Thirty seconds of 16 kHz mono s16le plus the WAV header.
+    std::vector<uint8_t> recording(960044, 0x5a);
     memcpy(recording.data(), "RIFF", 4);
     uint8_t* frame = nullptr;
     responseAllocationSize = 0;
@@ -227,13 +227,13 @@ static void test_full_recording_copy_owns_payload() {
     TEST_ASSERT_EQUAL_MEMORY(recording.data(), frame + outbound::BINARY_HEADER_BYTES, recording.size());
     std::fill(recording.begin(), recording.end(), 0);
     TEST_ASSERT_EQUAL_MEMORY("RIFF", frame + outbound::BINARY_HEADER_BYTES, 4);
-    TEST_ASSERT_EQUAL_UINT8(0x5a, frame[outbound::BINARY_HEADER_BYTES + 256043]);
+    TEST_ASSERT_EQUAL_UINT8(0x5a, frame[outbound::BINARY_HEADER_BYTES + recording.size() - 1]);
     free(frame);
 }
 
 static void test_response_limits_are_content_specific() {
     std::vector<uint8_t> data(outbound::MAX_WAV_RESPONSE_BYTES, 0x3c);
-    TEST_ASSERT_EQUAL_UINT(512 * 1024, outbound::binaryResponseLimit("audio/wav"));
+    TEST_ASSERT_EQUAL_UINT(1024 * 1024, outbound::binaryResponseLimit("audio/wav"));
     TEST_ASSERT_EQUAL_UINT(128 * 1024, outbound::binaryResponseLimit("image/jpeg"));
     TEST_ASSERT_EQUAL_UINT(128 * 1024, outbound::binaryResponseLimit("application/octet-stream"));
     TEST_ASSERT_EQUAL_UINT(128 * 1024 + 36, outbound::MAX_FRAME_BYTES);

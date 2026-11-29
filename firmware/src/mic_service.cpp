@@ -1,4 +1,5 @@
 #include <M5Unified.h>
+#include <atomic>
 #include <math.h>
 
 #include "mic_service.h"
@@ -12,6 +13,7 @@
 #include "audio_gate.h"
 #include "mic_recording_policy.h"
 #include "booth_mode.h"
+#include "outbound_protocol.h"
 
 #pragma pack(push, 1)
 struct WAVHeader {
@@ -31,7 +33,18 @@ struct WAVHeader {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(WAVHeader) == 44, "Unexpected WAV header size");
+static_assert(MIC_SAMPLE_RATE > 0 && MIC_MAX_RECORD_SECONDS > 0 && MIC_FRAME_SAMPLES > 0,
+              "Recording rate, duration and frame size must be positive");
+static_assert(uint64_t(MIC_SAMPLE_RATE) * MIC_MAX_RECORD_SECONDS * sizeof(int16_t) +
+                  sizeof(WAVHeader) <= outbound::MAX_WAV_RESPONSE_BYTES,
+              "Recording must fit the single bounded outbound WAV response");
+static_assert(PRE_TRIGGER_BUFFER_SAMPLES > 0 &&
+                  PRE_TRIGGER_BUFFER_SAMPLES <= MIC_SAMPLE_RATE * MIC_MAX_RECORD_SECONDS,
+              "Pretrigger audio must fit inside the recording sample budget");
+
 static int16_t* record_buffer = nullptr;
+// The total includes pretrigger and trailing silence; neither adds cap padding.
 static size_t max_samples = MIC_SAMPLE_RATE * MIC_MAX_RECORD_SECONDS;
 static size_t recorded_samples = 0;
 static MicState mic_state = MIC_IDLE;
@@ -49,9 +62,42 @@ static uint32_t stored_recording_count = 0;
 static uint32_t recording_started_ms = 0;
 static bool recording_has_voice = false;
 static RecordingSource recording_source = RecordingSource::VOICE;
+static const char* last_finish_reason = "none";
+static uint32_t last_recording_duration_ms = 0;
+static bool last_recording_stored = false;
 
 static constexpr uint32_t TOUCH_INPUT_SETTLE_MS = 250;
 static constexpr uint32_t TOUCH_VOICE_START_TIMEOUT_MS = 4000;
+// Hardware wall-clock lease, independent of successful samples or loop progress.
+// One frame of headroom covers settle/frame alignment without enlarging the WAV.
+static constexpr uint32_t TOUCH_CAPTURE_LIMIT_MS = MIC_MAX_RECORD_SECONDS * 1000UL +
+    TOUCH_INPUT_SETTLE_MS + (MIC_FRAME_SAMPLES * 1000UL + MIC_SAMPLE_RATE - 1) / MIC_SAMPLE_RATE;
+static std::atomic<bool> touchLeaseArmed{false};
+static std::atomic<bool> touchLeaseExpired{false};
+static uint32_t touchLeaseStartedMs = 0;  // Protected by the audio gate.
+static TaskHandle_t touchLeaseTask = nullptr;
+
+// HTTP parsing can block loop(). This task owns only hardware shutdown, not
+// the main-loop recording buffers, WAV store, or face state.
+static void serviceTouchCaptureLease() {
+    if (!touchLeaseArmed.load()) return;
+    if (!audioGateEnter("mic-touch-deadline", 20)) return;
+    if (touchLeaseArmed.load() && millis() - touchLeaseStartedMs >= TOUCH_CAPTURE_LIMIT_MS) {
+        if (M5.Mic.isRunning()) M5.Mic.end();
+        if (!M5.Mic.isRunning()) {
+            touchLeaseExpired.store(true);
+            touchLeaseArmed.store(false);
+        }
+    }
+    audioGateLeave("mic-touch-deadline");
+}
+
+static void touchCaptureLeaseTask(void*) {
+    for (;;) {
+        serviceTouchCaptureLease();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
 
 // プリトリガーリングバッファ
 static int16_t pre_trigger_buf[PRE_TRIGGER_BUFFER_SAMPLES];
@@ -70,6 +116,8 @@ static inline float calcRmsNorm(const int16_t* data, size_t n) {
 }
 
 static bool storeRecordingForMcp(int16_t* audio_data, size_t sample_count, RecordingSource source);
+static bool startMicrophone(bool explicitTouch);
+static void finishRecording(const char* reason, bool discard);
 
 const char* getMicStateName() {
     switch (mic_state) {
@@ -94,6 +142,11 @@ MicRuntimeStatus getMicRuntimeStatus() {
     status.touchTriggerCount = touch_trigger_count;
     status.storedRecordingCount = stored_recording_count;
     status.recordingSource = mic_state == MIC_RECORDING ? recordingSourceName(recording_source) : "none";
+    status.lastFinishReason = last_finish_reason;
+    status.lastRecordingDurationMs = last_recording_duration_ms;
+    status.lastRecordingStored = last_recording_stored;
+    status.maxRecordingMs = MIC_MAX_RECORD_SECONDS * 1000UL;
+    status.silenceHoldMs = MIC_SILENCE_HOLD_MS;
     return status;
 }
 
@@ -164,7 +217,9 @@ static void beginRecording(uint32_t now, RecordingSource source, bool includePre
 }
 
 bool requestTouchRecording() {
-    if (isBoothMode() || capture_stop_pending) return false;
+    if (isMicrophoneMuted() || capture_stop_pending || isPlaybackActive() ||
+        isPcmStreamActive() || !canReplaceWithTouch(mic_state, recording_source)) return false;
+    if (isTouchOnlyMode() && !M5.Mic.isRunning() && !startMicrophone(true)) return false;
     if (!record_buffer || !M5.Mic.isEnabled() || !M5.Mic.isRunning() ||
         isPlaybackActive() || isPcmStreamActive() ||
         !canReplaceWithTouch(mic_state, recording_source)) {
@@ -211,8 +266,10 @@ static void applyMicConfig() {
     M5.Mic.config(mic_cfg);
 }
 
-bool initMicrophone() {
-    if (isBoothMode() || capture_stop_pending) return false;
+bool initMicrophone() { return startMicrophone(false); }
+
+static bool startMicrophone(bool explicitTouch) {
+    if (isMicrophoneMuted() || (isTouchOnlyMode() && !explicitTouch) || capture_stop_pending) return false;
     Serial.println("[MIC] Initializing microphone...");
 
     // プリトリガーバッファをリセット（初回 & 再開時共通）
@@ -225,13 +282,23 @@ bool initMicrophone() {
         Serial.println("[MIC] Audio gate busy; init skipped");
         return false;
     }
+    if (isTouchOnlyMode() && !touchLeaseTask &&
+        xTaskCreatePinnedToCore(touchCaptureLeaseTask, "mic-touch-limit", 3072,
+                               nullptr, 2, &touchLeaseTask, 1) != pdPASS) {
+        audioGateLeave("mic-init");
+        return false;
+    }
     if (M5.Speaker.isRunning()) {
         M5.Speaker.end();
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 
     applyMicConfig();
+    touchLeaseExpired.store(false);
+    touchLeaseStartedMs = millis();
+    touchLeaseArmed.store(isTouchOnlyMode());
     mic_started = M5.Mic.begin();
+    if (!mic_started) touchLeaseArmed.store(false);
     audioGateLeave("mic-init");
 
     if (!mic_started) {
@@ -246,6 +313,7 @@ bool initMicrophone() {
             Serial.println("[MIC] Failed to allocate record buffer");
             if (audioGateEnter("mic-alloc-fail", 1000)) {
                 M5.Mic.end();
+                touchLeaseArmed.store(false);
                 audioGateLeave("mic-alloc-fail");
             }
             return false;
@@ -260,7 +328,7 @@ bool initMicrophone() {
     return true;
 }
 
-bool suspendMicrophoneCapture() {
+bool suspendMicrophoneCapture(bool discardStoredRecording) {
     capture_stop_pending = true;
     const bool wasRecording = mic_state != MIC_IDLE;
     mic_state = MIC_IDLE;
@@ -274,7 +342,7 @@ bool suspendMicrophoneCapture() {
     pre_buf_full = false;
     memset(pre_trigger_buf, 0, sizeof(pre_trigger_buf));
     if (record_buffer) memset(record_buffer, 0, max_samples * sizeof(int16_t));
-    clearLastRecording();
+    if (discardStoredRecording) clearLastRecording();
     clearMicResumeRequest();
     if (wasRecording && !isPlaybackActive() && !isPcmStreamActive()) {
         setFaceExpression(FACE_IDLE);
@@ -284,6 +352,8 @@ bool suspendMicrophoneCapture() {
     if (M5.Mic.isRunning()) M5.Mic.end();
     const bool stopped = !M5.Mic.isRunning();
     if (stopped) {
+        touchLeaseArmed.store(false);
+        touchLeaseExpired.store(false);
         memset(capture_frame, 0, sizeof(capture_frame));
         capture_stop_pending = false;
     }
@@ -297,9 +367,34 @@ bool isMicrophoneCaptureStopped() {
 
 void serviceMicrophoneResume() {
     static uint32_t lastResumeAttemptMs = 0;
-    if (isBoothMode()) {
+    if (isMicrophoneMuted()) {
         clearMicResumeRequest();
         if (!isMicrophoneCaptureStopped()) suspendMicrophoneCapture();
+        return;
+    }
+    if (isTouchOnlyMode()) {
+        clearMicResumeRequest();
+        // Mic.end() clears the driver's running flag before returning. Observe
+        // it together with the deadline result under the same driver gate.
+        if (!capture_stop_pending && mic_state == MIC_RECORDING &&
+            recording_source == RecordingSource::TOUCH) {
+            if (!audioGateEnter("mic-touch-status", 0)) return;
+            const bool expired = touchLeaseExpired.load();
+            const bool running = M5.Mic.isRunning();
+            audioGateLeave("mic-touch-status");
+            if (expired) {
+                finishRecording("time_limit", false);
+                return;
+            }
+            if (running && !isPlaybackActive() && !isPcmStreamActive()) return;
+        }
+        if (capture_stop_pending || mic_state != MIC_RECORDING ||
+            recording_source != RecordingSource::TOUCH || !M5.Mic.isRunning() ||
+            isPlaybackActive() || isPcmStreamActive()) {
+            if (!isMicrophoneCaptureStopped() || mic_state != MIC_IDLE) {
+                suspendMicrophoneCapture(false);
+            }
+        }
         return;
     }
     if (capture_stop_pending && !suspendMicrophoneCapture()) return;
@@ -318,13 +413,45 @@ void serviceMicrophoneResume() {
     }
 }
 
+static void finishRecording(const char* reason, bool discard) {
+    mic_state = MIC_SENDING;
+    last_finish_reason = reason;
+    last_recording_duration_ms = uint64_t(recorded_samples) * 1000 / MIC_SAMPLE_RATE;
+    Serial.printf("[MIC] Record end: samples=%u reason=%s source=%s\n",
+                  (unsigned)recorded_samples, reason, recordingSourceName(recording_source));
+    setFaceExpression(FACE_THINKING);
+    const bool ok = !discard && storeRecordingForMcp(record_buffer, recorded_samples, recording_source);
+    last_recording_stored = ok;
+    Serial.printf("[MIC] Store recording result=%s\n", ok ? "OK" : "NG");
+    if (ok) stored_recording_count++;
+    if (!ok) setFaceExpression(FACE_IDLE);
+    mic_state = MIC_IDLE;
+    if (isTouchOnlyMode()) suspendMicrophoneCapture(false);
+}
+
 void updateMicrophone() {
-    if (isBoothMode() || capture_stop_pending) return;
+    if (isMicrophoneMuted() || capture_stop_pending) return;
+    if (isTouchOnlyMode()) {
+        if (mic_state != MIC_RECORDING || recording_source != RecordingSource::TOUCH) return;
+        // A failed capture/gate must not extend a deliberately opened session forever.
+        if (touchLeaseExpired.load() || millis() - recording_started_ms >= TOUCH_CAPTURE_LIMIT_MS) {
+            finishRecording("time_limit", false);
+            return;
+        }
+    }
     if (!M5.Mic.isEnabled() || !M5.Mic.isRunning()) return;
     if (!record_buffer) return;
     if (isPlaybackActive()) return;
 
     if (!audioGateEnter("mic-record", 0)) return;
+    // record() can call begin() internally. A deadline/playback task may have
+    // stopped hardware since our earlier checks; never reopen it implicitly.
+    if (!M5.Mic.isRunning() || isPlaybackActive() || isPcmStreamActive() ||
+        (isTouchOnlyMode() && (!touchLeaseArmed.load() || touchLeaseExpired.load() ||
+                             millis() - touchLeaseStartedMs >= TOUCH_CAPTURE_LIMIT_MS))) {
+        audioGateLeave("mic-record");
+        return;
+    }
     bool recorded = M5.Mic.record(capture_frame, MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
     audioGateLeave("mic-record");
     if (!recorded) {
@@ -402,18 +529,8 @@ void updateMicrophone() {
                 now - recording_started_ms >= TOUCH_VOICE_START_TIMEOUT_MS;
 
             if (maxed || silent_end || touch_start_timeout) {
-                mic_state = MIC_SENDING;
                 const char* reason = maxed ? "max" : (silent_end ? "silence" : "touch_start_timeout");
-                Serial.printf("[MIC] Record end: samples=%u reason=%s source=%s\n",
-                              (unsigned)recorded_samples, reason, recordingSourceName(recording_source));
-                setFaceExpression(FACE_THINKING);
-
-                bool ok = !touch_start_timeout &&
-                          storeRecordingForMcp(record_buffer, recorded_samples, recording_source);
-                Serial.printf("[MIC] Store recording result=%s\n", ok ? "OK" : "NG");
-                if (ok) stored_recording_count++;
-                if (!ok) setFaceExpression(FACE_IDLE);
-                mic_state = MIC_IDLE;
+                finishRecording(reason, touch_start_timeout);
             }
             break;
         }

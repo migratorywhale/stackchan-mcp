@@ -152,10 +152,12 @@ class StackchanConfig:
     elevenlabs_stability: float = 0.70
     elevenlabs_similarity: float = 0.75
     elevenlabs_tts_timeout: float = 30.0
+    fish_asr_model: str = "transcribe-1-pro"
 
 
-VALID_AUDIO_MODES = {"auto", "pcm", "wav"}
+VALID_AUDIO_MODES = {"auto", "pcm", "wav", "paused"}
 VALID_PCM_TRANSPORTS = {"auto", "udp", "tcp", "staged"}
+VALID_FISH_ASR_MODELS = {"transcribe-1", "transcribe-1-pro"}
 PCM_SAMPLE_RATE = 24000
 PCM_CHANNELS = 1
 PCM_SAMPLE_WIDTH = 2
@@ -232,6 +234,7 @@ def config_summary(config: StackchanConfig) -> dict[str, Any]:
             "elevenlabs_stability": config.elevenlabs_stability,
             "elevenlabs_similarity": config.elevenlabs_similarity,
         },
+        "asr": {"engine": "fish-audio", "model": config.fish_asr_model},
         "mcp_auth_token_configured": bool(config.mcp_auth_token),
         "timeouts": {
             "http_play": config.http_play_timeout,
@@ -309,6 +312,10 @@ def load_config() -> StackchanConfig:
     if pcm_transport not in VALID_PCM_TRANSPORTS:
         logger.warning("Invalid STACKCHAN_PCM_TRANSPORT=%s; using auto", pcm_transport)
         pcm_transport = "auto"
+
+    fish_asr_model = os.environ.get("STACKCHAN_FISH_ASR_MODEL", "transcribe-1-pro")
+    if fish_asr_model not in VALID_FISH_ASR_MODELS:
+        raise ValueError("Invalid STACKCHAN_FISH_ASR_MODEL; expected transcribe-1 or transcribe-1-pro")
 
     pcm_segment_bytes = clamp_int(
         env_int("STACKCHAN_PCM_SEGMENT_BYTES", PCM_SEGMENT_BYTES),
@@ -407,6 +414,7 @@ def load_config() -> StackchanConfig:
         ),
         edge_tts_bin=os.environ.get("EDGE_TTS_BIN", "edge-tts"),
         fish_audio_key=os.environ.get("FISH_AUDIO_KEY", ""),
+        fish_asr_model=fish_asr_model,
         fish_audio_model_zh=os.environ.get("FISH_AUDIO_MODEL_ZH", ""),
         fish_audio_model_en=os.environ.get("FISH_AUDIO_MODEL_EN", ""),
         elevenlabs_api_key=os.environ.get("ELEVENLABS_API_KEY", ""),

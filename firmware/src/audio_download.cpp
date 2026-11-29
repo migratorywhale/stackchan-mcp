@@ -10,7 +10,7 @@
 
 bool downloadVoice(const String& url, uint8_t** outData, size_t* outSize) {
     HTTPClient http;
-    Serial.printf("[DOWNLOAD] URL: %s\n", url.c_str());
+    Serial.println("[DOWNLOAD] Starting request");
 
     *outData = nullptr;
     *outSize = 0;

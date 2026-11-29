@@ -64,7 +64,6 @@ void startPetting(uint32_t nowMs, bool notifyHost = true) {
         }
     }
 
-    // The compiled WHALE_HAPPY asset is koke_cheering.gif.
     setWhaleFace(WHALE_HAPPY);
     pettingFaceRevision = getFaceCommandRevision();
     pettingOwnsFace = true;
@@ -144,9 +143,12 @@ void updateTouchService() {
         recordEvent("hold", nowMs);
         return;
     }
-    if (M5StackChan.TouchSensor.wasClicked() && !trajectory.suppressClick &&
+    // Both tap and hold release request recording; holding itself does not.
+    const bool recordingRelease = M5StackChan.TouchSensor.wasClicked() ||
+                                  M5StackChan.TouchSensor.wasReleasedAfterHold();
+    if (recordingRelease && !trajectory.suppressClick &&
         nowMs - lastSwipeMs > CLICK_AFTER_SWIPE_GUARD_MS) {
-        if (isBoothMode()) {
+        if (isMicrophoneMuted()) {
             recordEvent("booth_feedback", nowMs);
             startPetting(nowMs, false);
             return;

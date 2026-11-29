@@ -5,11 +5,12 @@ import struct
 import subprocess
 import time
 from contextlib import suppress
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import requests
 
+from .playback_diagnostics import current_attempt, diagnose_pcm
 from .stackchan_config import (
     PCM_CONTENT_TYPE,
     PCM_SAMPLE_RATE,
@@ -19,11 +20,33 @@ from .stackchan_config import (
     StackchanConfig,
 )
 
+InputMode = Literal["normal", "muted", "touch_only"]
+
+
+def validate_input_policy(enabled: bool | None, mode: InputMode | None) -> None:
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError("enabled must be a JSON boolean or null (query)")
+    if mode is not None and (type(mode) is not str or mode not in ("normal", "muted", "touch_only")):
+        raise ValueError("mode must be normal, muted, or touch_only")
+    if enabled is not None and mode is not None:
+        raise ValueError("enabled and mode are mutually exclusive")
+
 
 class PcmPlaybackError(RuntimeError):
     def __init__(self, message: str, *, started: bool = False):
         super().__init__(message)
         self.started = started
+
+
+def _relay_rejected_before_dispatch(exc: requests.HTTPError) -> bool:
+    response = exc.response
+    if response is None or response.status_code != 409:
+        return False
+    try:
+        # Device conflicts and unknown completion must never replay speech.
+        return response.json() == {"error": "Device channel busy; command was not queued"}
+    except ValueError:
+        return False
 
 
 class CurlResponse:
@@ -273,11 +296,13 @@ class StackchanClient:
         """Read booth status without changing capture or consuming recorded audio."""
         return self._booth_mode_request("get")
 
-    def set_booth_mode(self, enabled: bool) -> dict:
+    def set_booth_mode(self, enabled: bool | None = None, *, mode: InputMode | None = None) -> dict:
         """Explicitly set durable outing mode once; never toggle or retry a write."""
-        if type(enabled) is not bool:
-            raise ValueError("enabled must be a JSON boolean")
-        return self._booth_mode_request("post", {"enabled": enabled})
+        validate_input_policy(enabled, mode)
+        if enabled is None and mode is None:
+            raise ValueError("enabled must be a JSON boolean or an explicit mode must be supplied")
+        body = {"mode": mode} if mode is not None else {"enabled": enabled}
+        return self._booth_mode_request("post", body)
 
     def _booth_mode_request(self, method: str, body: dict | None = None) -> dict:
         response = self.request(
@@ -406,12 +431,17 @@ class StackchanClient:
             "get",
             f"{self.base_url}/snapshot?{query}",
             timeout=self.config.http_snapshot_timeout if timeout is None else timeout,
+            headers={"X-Stackchan-Wait-For-Idle": "1"} if self.config.transport == "relay" else None,
         )
         if resp.status_code == 200:
             return resp.content, len(resp.content)
         return None, 0
 
     def snapshot(self) -> tuple[bytes | None, int]:
+        if self.config.transport == "relay":
+            # Firmware already discards a stale frame. Do not hide a failed
+            # outbound capture by issuing another command on the same channel.
+            return self.snapshot_once(preview=True)
         with suppress(Exception):
             self.snapshot_once(
                 preview=False,
@@ -420,6 +450,7 @@ class StackchanClient:
         return self.snapshot_once(preview=True)
 
 
+@diagnose_pcm("staged")
 def post_pcm_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_processing) -> dict:
     import struct
     import uuid
@@ -429,8 +460,11 @@ def post_pcm_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_proces
     total_size = 0
     last_result = None
     session_id = uuid.uuid4().hex
+    diagnostic = current_attempt()
+    diagnostic.set_session(session_id)
     segment_index = 0
     started = False
+    busy_retry_used = False
     first_chunk_ms = None
     first_segment_ms = None
     pending_segment = None
@@ -445,6 +479,7 @@ def post_pcm_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_proces
 
     def post_segment(segment: bytes, *, final: bool) -> dict:
         nonlocal declicked_samples, first_segment_ms, last_segment_tail_sample, segment_index, started
+        nonlocal busy_retry_used
         if not segment or len(segment) % PCM_SAMPLE_WIDTH != 0:
             raise ValueError(f"invalid PCM payload size: {len(segment)}")
         segment, declicked = audio_processing.declick_pcm_segment(
@@ -459,34 +494,49 @@ def post_pcm_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_proces
             f"&final={1 if final else 0}&mode=staged"
         )
         try:
-            resp = client.request(
-                "post",
-                url,
-                data=segment,
-                headers={
-                    "Content-Type": PCM_CONTENT_TYPE,
-                    "X-Stackchan-Pcm-Session": session_id,
-                    "X-Stackchan-Pcm-Seq": str(segment_index),
-                    "X-Stackchan-Pcm-Final": "1" if final else "0",
-                    "X-Stackchan-Pcm-Mode": "staged",
-                },
-                timeout=client.config.pcm_segment_post_timeout,
-            )
-            resp.raise_for_status()
+            diagnostic.submitting(segment)
+            while True:
+                try:
+                    resp = client.request(
+                        "post",
+                        url,
+                        data=segment,
+                        headers={
+                            "Content-Type": PCM_CONTENT_TYPE,
+                            "X-Stackchan-Pcm-Session": session_id,
+                            "X-Stackchan-Pcm-Seq": str(segment_index),
+                            "X-Stackchan-Pcm-Final": "1" if final else "0",
+                            "X-Stackchan-Pcm-Mode": "staged",
+                        },
+                        timeout=client.config.pcm_segment_post_timeout,
+                    )
+                    if not relay:
+                        diagnostic.send_completed(segment)
+                    resp.raise_for_status()
+                    break
+                except requests.HTTPError as exc:
+                    if not relay or busy_retry_used or not _relay_rejected_before_dispatch(exc):
+                        raise
+                    # Reuse only this unadmitted segment; hash its PCM once.
+                    busy_retry_used = True
+                    diagnostic.admission_retries += 1
+                    time.sleep(1.5)
+            if relay:
+                diagnostic.send_completed(segment)
             result = resp.json()
         except requests.HTTPError as exc:
-            body = getattr(exc.response, "text", "") if exc.response is not None else ""
+            status = exc.response.status_code if exc.response is not None else "unknown"
             raise PcmPlaybackError(
-                f"PCM segment HTTP failed: {exc} body={body[:200]}",
+                f"PCM segment HTTP failed: status={status}",
                 started=started,
             ) from exc
         except ValueError as exc:
-            raise PcmPlaybackError(f"PCM segment returned invalid JSON: {exc}", started=started) from exc
+            raise PcmPlaybackError("PCM segment returned invalid JSON", started=started) from exc
         except requests.RequestException as exc:
-            raise PcmPlaybackError(f"PCM segment request failed: {exc}", started=started) from exc
+            raise PcmPlaybackError("PCM segment request failed", started=started) from exc
 
-        if not result.get("success"):
-            raise PcmPlaybackError(f"PCM segment play failed: {result}", started=started)
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise PcmPlaybackError("PCM segment play failed: device did not confirm success", started=started)
         if not result.get("staged"):
             started = True
         if first_segment_ms is None:
@@ -592,6 +642,7 @@ def post_pcm_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_proces
     return result
 
 
+@diagnose_pcm("tcp")
 def post_pcm_tcp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_processing) -> dict:
     import uuid
 
@@ -600,6 +651,8 @@ def post_pcm_tcp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
 
     started_at = time.perf_counter()
     session_id = uuid.uuid4().hex
+    diagnostic = current_attempt()
+    diagnostic.set_session(session_id)
     first_chunk_ms = None
     first_send_ms = None
     total_input_size = 0
@@ -689,7 +742,9 @@ def post_pcm_tcp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
                     raise PcmPlaybackError(f"PCM TCP stream rejected: {message}", started=False)
                 accepted = True
 
+                diagnostic.submitting(initial_buffer)
                 sock.sendall(initial_buffer)
+                diagnostic.send_completed(initial_buffer)
                 total_sent_size += len(initial_buffer)
                 first_send_ms = round((time.perf_counter() - started_at) * 1000)
 
@@ -697,7 +752,9 @@ def post_pcm_tcp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
                     chunk = next_conditioned_chunk()
                     if chunk is None:
                         break
+                    diagnostic.submitting(chunk)
                     sock.sendall(chunk)
+                    diagnostic.send_completed(chunk)
                     total_sent_size += len(chunk)
                 if pending_sample_bytes:
                     raise PcmPlaybackError(
@@ -783,6 +840,7 @@ def _fade_pcm_tail_to_silence(buffer: bytearray, real_len: int, samples: int) ->
     return ramp
 
 
+@diagnose_pcm("udp")
 def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_processing) -> dict:
     import uuid
 
@@ -791,6 +849,7 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
 
     started_at = time.perf_counter()
     diagnostic_id = uuid.uuid4().hex
+    diagnostic = current_attempt()
     first_chunk_ms = None
     first_send_ms = None
     total_input_size = 0
@@ -807,13 +866,14 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
 
     session = client.start_audio_session()
     if not session.get("success"):
-        raise PcmPlaybackError(f"PCM UDP session failed: {session}", started=False)
+        raise PcmPlaybackError("PCM UDP session failed", started=False)
     accepted = True
     session_id = str(session.get("session", ""))
+    diagnostic.set_session(diagnostic_id)
     token = int(session.get("token", 0))
     udp_port = int(session.get("udp_port", 0))
     if not session_id or token == 0 or udp_port <= 0:
-        raise PcmPlaybackError(f"PCM UDP session returned invalid metadata: {session}", started=False)
+        raise PcmPlaybackError("PCM UDP session returned invalid metadata", started=False)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(client.config.pcm_stream_io_timeout)
@@ -849,8 +909,11 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
             0,
         )
         packet = header + payload
+        if not end:
+            diagnostic.submitting(payload)
         sock.sendto(packet, address)
         if not end:
+            diagnostic.send_completed(payload)
             total_sent_size += len(payload)
             if first_send_ms is None:
                 first_send_ms = round((time.perf_counter() - started_at) * 1000)
@@ -957,7 +1020,7 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
 
     result = {
         "success": True,
-        "session": session_id,
+        "session": diagnostic_id,
         "transport": "udp",
         "frames": seq,
         "segments": seq,
@@ -985,7 +1048,7 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
     if not completion_status:
         raise PcmPlaybackError(
             "PCM UDP playback could not be verified: no completion status from device "
-            f"(sent_frames={seq}, session={session_id})",
+            f"(sent_frames={seq})",
             started=True,
         )
     # This dominates whatever else the status reports: a completion status -- even a stale
@@ -994,7 +1057,7 @@ def post_pcm_udp_stream(client: StackchanClient, pcm_chunks, audio_dir, audio_pr
     if seq > 0 and frames_received == 0:
         raise PcmPlaybackError(
             "PCM UDP playback incomplete: device received no frames "
-            f"(sent_frames={seq}, session={session_id})",
+            f"(sent_frames={seq})",
             started=True,
         )
     if (

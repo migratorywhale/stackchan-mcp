@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from mcp_server import audio_processing  # noqa: E402
-from mcp_server.audio_server import AUDIO_DIR  # noqa: E402
+from mcp_server.audio_server import recording_directory, save_recording  # noqa: E402
 from mcp_server.stackchan_config import StackchanConfig, load_config  # noqa: E402
 from mcp_server.telemetry import emit_event, new_request_id  # noqa: E402
 from mcp_server.voice_inbox import append_event, resolve_inbox_path  # noqa: E402
@@ -402,11 +402,8 @@ def build_recorder_page(options: ServerOptions) -> str:
 </html>"""
 
 
-def save_uploaded_wav(audio_data: bytes, audio_dir: Path = AUDIO_DIR) -> Path:
-    audio_dir.mkdir(parents=True, exist_ok=True)
-    wav_path = audio_dir / f"upload_{time.time_ns()}.wav"
-    wav_path.write_bytes(audio_data)
-    return wav_path
+def save_uploaded_wav(audio_data: bytes, audio_dir: Path | None = None) -> Path:
+    return save_recording(audio_data, recording_directory(audio_dir), "upload_")
 
 
 def build_transcript_event(
@@ -437,7 +434,7 @@ def process_uploaded_wav(
     config: StackchanConfig,
     *,
     lang: str = "zh",
-    audio_dir: Path = AUDIO_DIR,
+    audio_dir: Path | None = None,
     transcribe_fn=audio_processing.transcribe_audio,
     request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -653,8 +650,8 @@ class VoiceUploadHandler(BaseHTTPRequestHandler):
                 lang=self.voice_server.options.lang,
                 request_id=request_id,
             )
-        except Exception as exc:
-            write_json(self, 500, {"ok": False, "error": str(exc)})
+        except Exception:
+            write_json(self, 500, {"ok": False, "error": "Could not process uploaded audio"})
             return
 
         inbox_path = self.voice_server.options.inbox_path
@@ -724,7 +721,7 @@ class VoiceUploadHandler(BaseHTTPRequestHandler):
             200,
             {
                 "ok": True,
-                "event": event,
+                "event": {key: value for key, value in event.items() if key != "wav_path"},
                 "inbox_appended": appended_to_inbox,
                 "frontend": frontend,
                 "timing_ms": timing_ms,

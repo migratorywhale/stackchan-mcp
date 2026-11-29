@@ -1,4 +1,7 @@
 #include <M5Unified.h>
+#include <M5StackChan.h>
+#include <WiFi.h>
+#include <esp_system.h>
 #include <WebServer.h>
 #include <uri/UriBraces.h>
 #include <ArduinoJson.h>
@@ -8,6 +11,8 @@
 #include "camera_service.h"
 #include "face_service.h"
 #include "playback_service.h"
+#include "playback_diagnostics_json.h"
+#include "power_status_json.h"
 #include "mic_service.h"
 #include "recording_store.h"
 #include "pcm_upload.h"
@@ -16,6 +21,8 @@
 #include "env_service.h"
 #include "touch_service.h"
 #include "firmware_command.h"
+#include "outbound_service.h"
+#include "wifi_manager.h"
 #include "booth_mode.h"
 
 static WebServer httpServer(80);
@@ -117,12 +124,12 @@ static void handlePlay() {
     task.voice_url = String(voice_url);
     task.priority  = PRIORITY_NORMAL;
     if (!enqueueAudioTask(task)) {
-        Serial.printf("[HTTP] POST /play -> queue failed: %s\n", voice_url);
+        Serial.println("[HTTP] POST /play -> queue failed");
         server.send(503, "application/json", "{\"success\":false,\"error\":\"play queue full\"}");
         return;
     }
 
-    Serial.printf("[HTTP] POST /play -> queued: %s\n", voice_url);
+    Serial.println("[HTTP] POST /play -> queued");
     server.send(200, "application/json", "{\"success\":true}");
 }
 
@@ -290,12 +297,18 @@ static void handleMode() {
 // GET/POST /booth: persistent microphone capture policy.
 // ────────────────────────────────────────────
 static void sendBoothStatus(bool success = true) {
-    if (isBoothMode() && !isMicrophoneCaptureStopped()) success = false;
+    if (!isBoothModePersisted() ||
+        (isMicrophoneMuted() && !isMicrophoneCaptureStopped()) ||
+        (isTouchOnlyMode() && strcmp(getMicStateName(), "recording") != 0 &&
+         !isMicrophoneCaptureStopped())) success = false;
     JsonDocument doc;
     doc["success"] = success;
     doc["booth_mode"] = isBoothMode();
     doc["persisted"] = isBoothModePersisted();
-    doc["capture_allowed"] = !isBoothMode();
+    doc["input_mode"] = getInputModeName();
+    doc["capture_allowed"] = !isMicrophoneMuted();
+    doc["continuous_capture_allowed"] = !isBoothMode();
+    doc["touch_capture_allowed"] = !isMicrophoneMuted();
     doc["mic_running"] = M5.Mic.isRunning();
     if (!success) doc["error"] = "Booth mode transition incomplete; inspect status before retrying";
     String body;
@@ -309,24 +322,49 @@ static void handleBoothSet() {
     JsonDocument doc;
     if (!server.hasArg("plain") ||
         deserializeJson(doc, server.arg("plain")) != DeserializationError::Ok ||
-        !doc.is<JsonObject>() || doc.size() != 1 || !doc["enabled"].is<bool>()) {
-        server.send(400, "application/json", "{\"success\":false,\"error\":\"expected only enabled: boolean\"}");
+        !doc.is<JsonObject>() || doc.size() != 1) {
+        server.send(400, "application/json", "{\"success\":false,\"error\":\"expected enabled: boolean or mode: normal/muted/touch_only\"}");
         return;
     }
-    sendBoothStatus(setBoothMode(doc["enabled"].as<bool>()));
+    if (doc["enabled"].is<bool>()) {
+        sendBoothStatus(setBoothMode(doc["enabled"].as<bool>()));
+        return;
+    }
+    if (doc["mode"].is<const char*>()) {
+        const String mode = doc["mode"].as<String>();
+        if (mode == "normal" || mode == "muted" || mode == "touch_only") {
+            const InputMode value = mode == "normal" ? InputMode::NORMAL :
+                                    mode == "muted" ? InputMode::MUTED : InputMode::TOUCH_ONLY;
+            sendBoothStatus(setInputMode(value));
+            return;
+        }
+    }
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"expected enabled: boolean or mode: normal/muted/touch_only\"}");
 }
 
 // GET /audio/status: recording state and monotonic host pet-notification counter.
 static void handleAudioStatus() {
     TouchRuntimeStatus touch = getTouchRuntimeStatus();
+    MicRuntimeStatus mic = getMicRuntimeStatus();
     String body = "{\"ready\":";
-    body += !isBoothMode() && hasLastRecording() ? "true" : "false";
+    body += !isMicrophoneMuted() && hasLastRecording() ? "true" : "false";
     body += ",\"booth_mode\":";
     body += isBoothMode() ? "true" : "false";
+    body += ",\"input_mode\":\"";
+    body += getInputModeName();
+    body += "\"";
     body += ",\"mode\":\"mcp\",\"source\":\"";
     body += recordingSourceName(getLastRecordingSource());
     body += "\",\"touch_pet_count\":";
     body += String(touch.petCount);
+    body += ",\"mic_state\":\"";
+    body += getMicStateName();
+    body += "\",\"last_recording_finish_reason\":\"";
+    body += mic.lastFinishReason;
+    body += "\",\"last_recording_duration_ms\":";
+    body += String(mic.lastRecordingDurationMs);
+    body += ",\"last_recording_stored\":";
+    body += mic.lastRecordingStored ? "true" : "false";
     body += "}";
     server.send(200, "application/json", body);
 }
@@ -336,7 +374,7 @@ static void handleAudioStatus() {
 // → 録音済みWAVをそのまま返す（1回読んだらクリア）
 // ────────────────────────────────────────────
 static void handleAudio() {
-    if (isBoothMode()) {
+    if (isMicrophoneMuted()) {
         server.send(409, "application/json", "{\"success\":false,\"error\":\"microphone capture blocked by booth mode\"}");
         return;
     }
@@ -503,6 +541,22 @@ static void handleTouchStatus() {
 // GET /playback/status
 // → Combined runtime diagnostics for playback, microphone, queues, and memory
 // ────────────────────────────────────────────
+static void handlePlaybackDiagnostics() {
+    uint64_t sequence = 0;
+    if (server.hasArg("sequence") &&
+        !playback_diagnostics::parseSequence(server.arg("sequence").c_str(), sequence)) {
+        server.send(400, "application/json", "{\"error\":\"sequence must be a positive integer\"}");
+        return;
+    }
+    playback_diagnostics::Snapshot snapshot;
+    getPlaybackDiagnostics().snapshot(snapshot, sequence);
+    JsonDocument doc;
+    playback_diagnostics::writeDiagnostics(doc, snapshot);
+    String body;
+    serializeJson(doc, body);
+    server.send(sequence && !snapshot.found ? 404 : 200, "application/json", body);
+}
+
 static void handlePlaybackStatus() {
     PlaybackStatus playback = getPlaybackStatus();
     PcmStreamStatus stream = getPcmStreamStatus();
@@ -511,6 +565,7 @@ static void handlePlaybackStatus() {
     MicRuntimeStatus mic = getMicRuntimeStatus();
 
     JsonDocument doc;
+    if (server.outbound) appendLastSnapshotTransfer(doc);
     bool streamActive = stream.active || stream.playing;
     bool udpActive = stream.udpActive || stream.udpPlaying;
     doc["playing"] = playback.playing || streamActive || udpActive;
@@ -556,9 +611,19 @@ static void handlePlaybackStatus() {
     doc["download_watchdog_ms"] = playback.downloadWatchdogMs;
     doc["started_ms"] = playback.startedMs;
     doc["deadline_ms"] = playback.deadlineMs;
+    doc["speaker_guard_enabled"] = true;
+    doc["speaker_last_start_verified"] = playback.speakerVerified;
+    doc["speaker_check_error"] = playback.speakerCheckError;
+    doc["speaker_check_register"] = playback.speakerCheckRegister;
+    doc["speaker_check_expected"] = playback.speakerCheckExpected;
+    doc["speaker_check_actual"] = playback.speakerCheckActual;
+    doc["speaker_rejected_starts"] = playback.speakerRejectedStarts;
     doc["mic_state"] = getMicStateName();
     doc["booth_mode"] = isBoothMode();
     doc["booth_mode_persisted"] = isBoothModePersisted();
+    doc["input_mode"] = getInputModeName();
+    doc["continuous_capture_allowed"] = !isBoothMode();
+    doc["touch_capture_allowed"] = !isMicrophoneMuted();
     doc["mic_enabled"] = mic.enabled;
     doc["mic_running"] = mic.running;
     doc["mic_last_rms"] = mic.lastRms;
@@ -570,6 +635,11 @@ static void handlePlaybackStatus() {
     doc["mic_touch_trigger_count"] = mic.touchTriggerCount;
     doc["mic_recording_source"] = mic.recordingSource;
     doc["mic_stored_recording_count"] = mic.storedRecordingCount;
+    doc["mic_max_recording_ms"] = mic.maxRecordingMs;
+    doc["mic_silence_hold_ms"] = mic.silenceHoldMs;
+    doc["mic_last_finish_reason"] = mic.lastFinishReason;
+    doc["mic_last_recording_duration_ms"] = mic.lastRecordingDurationMs;
+    doc["mic_last_recording_stored"] = mic.lastRecordingStored;
     doc["mic_resume_requested"] = playback.micResumeRequested;
     doc["servo_ready"] = servo.ready;
     doc["gesture_active"] = servo.gestureActive;
@@ -582,6 +652,16 @@ static void handlePlaybackStatus() {
     doc["audio_gate_lock_count"] = audio.lockCount;
     doc["audio_gate_failed_acquire_count"] = audio.failedAcquireCount;
     doc["stack_watermark"] = audio.stackWatermark;
+    doc["uptime_ms"] = millis();
+    doc["esp_reset_reason_code"] = static_cast<int>(esp_reset_reason());
+    doc["wifi_connected"] = WiFi.status() == WL_CONNECTED;
+    if (WiFi.status() == WL_CONNECTED) doc["wifi_rssi_dbm"] = WiFi.RSSI();
+    doc["wifi_power_save"] = WiFi.getSleep();
+    appendWiFiLinkDiagnostics(doc);
+    power_diagnostics::writePowerStatus(doc, isCameraSessionActive(), [] {
+        return power_diagnostics::Readings{
+            M5StackChan.getBatteryVoltage(), M5StackChan.getBatteryCurrent()};
+    });
 
     String body;
     serializeJson(doc, body);
@@ -839,6 +919,7 @@ void initHttpServer() {
     httpServer.on("/servo/status", HTTP_GET,  handleServoStatus);
     httpServer.on("/touch/status", HTTP_GET,  handleTouchStatus);
     httpServer.on("/playback/status", HTTP_GET, handlePlaybackStatus);
+    httpServer.on("/playback/diagnostics", HTTP_GET, handlePlaybackDiagnostics);
     httpServer.on("/snapshot",     HTTP_GET,  handleSnapshot);
     httpServer.on("/camera/session", HTTP_POST, handleCameraSessionStart);
     httpServer.on("/camera/session", HTTP_DELETE, handleCameraSessionStop);
@@ -864,6 +945,7 @@ void executeFirmwareCommand(FirmwareCommand& command) {
     static const Route routes[] = {
         {"GET", "/status", handlePlaybackStatus},
         {"GET", "/playback/status", handlePlaybackStatus},
+        {"GET", "/playback/diagnostics", handlePlaybackDiagnostics},
         {"GET", "/env", handleEnv},
         {"GET", "/face", handleFace},
         {"GET", "/snapshot", handleSnapshot},

@@ -18,6 +18,7 @@ from .stackchan_config import (
     PCM_CONTENT_TYPE,
     PCM_SAMPLE_RATE,
     PCM_SAMPLE_WIDTH,
+    VALID_FISH_ASR_MODELS,
     StackchanConfig,
 )
 
@@ -335,12 +336,17 @@ def iter_fish_pcm_stream(text: str, lang: str, config: StackchanConfig):
 
 
 def transcribe_audio(wav_path: Path, lang: str, config: StackchanConfig) -> dict:
+    if config.fish_asr_model not in VALID_FISH_ASR_MODELS:
+        raise ValueError("Unsupported Fish ASR model")
+    data = {"language": lang}
+    if config.fish_asr_model == "transcribe-1-pro":
+        data.update(diarize="false", tag_audio_events="false", ignore_timestamps="true")
     with open(wav_path, "rb") as f:
         resp = requests.post(
             "https://api.fish.audio/v1/asr",
-            headers={"Authorization": f"Bearer {config.fish_audio_key}"},
+            headers={"Authorization": f"Bearer {config.fish_audio_key}", "model": config.fish_asr_model},
             files={"audio": f},
-            data={"language": lang},
+            data=data,
             timeout=config.fish_asr_timeout,
         )
     resp.raise_for_status()

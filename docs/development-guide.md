@@ -153,6 +153,23 @@ Important configuration groups:
   and pre-trigger buffer size: microphone capture behavior.
 - `DISPLAY_BRIGHTNESS`: CoreS3 display brightness.
 
+The public defaults are an 8-second recording budget and a 1,500 ms silence
+hold. The recording budget includes pretrigger and trailing silence. At 16 kHz mono
+signed 16-bit, an optional 15-second budget produces at most a 480,044-byte
+WAV. Tune `MIC_MAX_RECORD_SECONDS` and `MIC_SILENCE_HOLD_MS` explicitly for a
+longer capture window. WAV replies must fit the response-only 1 MiB outbound
+limit; incoming PCM and JPEG retain their separate 128 KiB limits.
+`/audio/status` exposes the last finish reason, recorded duration and whether
+the clip was stored; `/playback/status` also reports the compiled recording
+budget and silence hold. These status calls do not consume a recording.
+
+Before staged PCM or downloaded WAV playback, firmware reads back the CoreS3
+AW88298 configuration written by pinned M5Unified 0.2.15. A read failure or
+configuration mismatch refuses playback and ends the speaker before releasing
+its buffer. `/playback/status` exposes the last check and rejection count.
+This verifies configuration, not analog sound quality, and is not proof that
+an intermittent static-noise issue is resolved.
+
 ## Device HTTP API
 
 The firmware exposes an HTTP API on port 80.
@@ -173,6 +190,20 @@ The firmware exposes an HTTP API on port 80.
 | `POST` | `/face` | Set face expression | Body: `{"face":"calm"}` |
 | `GET` | `/face` | Read current face expression | Returns current face name |
 | `GET` | `/snapshot` | Capture camera image | Returns a 320x240 JPEG and previews it on the display for six seconds |
+
+If the device shows a preview but the caller receives no image, inspect status
+before taking another picture. Match the request ID from authenticated relay
+status (`diagnostics.snapshot_failures`) to `last_snapshot_transfer` in the
+device's **outbound** playback status. Compare `failed_write_ms` and
+`accepted_frame_bytes` with the relay's `last_rx_age_ms`. A local socket
+accepting bytes does not mean the relay received them. Compare the boot-relative
+`wifi_link` history with `last_snapshot_transfer.finished_uptime_ms` on the same
+boot. Older firmware may omit these fields; a missing value is not a measured zero.
+
+For a controlled Wi-Fi comparison, `STACKCHAN_WIFI_DISABLE_POWER_SAVE=1`
+disables station power saving at build time. Leave the option unset for normal
+use; the default does not change the SDK's power policy. A difference in signal
+strength or write time alone does not establish the cause of a disconnect.
 
 Supported face names are `calm`, `thinking`, `happy`, `sleepy`, `shy`, `smug`,
 and `pouty`.
@@ -236,6 +267,14 @@ live transport:
   segments with `X-Stackchan-Pcm-Mode: staged`; firmware joins them in PSRAM
   and starts playback only after the final segment. This remains the fallback
   PCM path when TCP cannot connect before playback starts.
+
+Relay speech has one bounded admission retry per utterance. Only HTTP 409 with
+the exact JSON object `{"error":"Device channel busy; command was not queued"}`
+permits a 1.5-second wait followed by resending that same segment. The PCM bytes,
+session, sequence and final flag do not change; TTS and accepted prefixes do not
+restart. Other errors, timeouts, direct transport and non-speech calls never gain
+this retry. Diagnostic CRCs count logical PCM once; `admission_retries` separately
+records resubmissions. This does not reserve the channel or fix speaker noise.
 
 The legacy immediate HTTP PCM segment path remains available for direct tests:
 
@@ -323,15 +362,23 @@ STACKCHAN_AUDIO_MODE=pcm STACKCHAN_SAVE_PCM=1 MAC_IP="$MAC_IP" STACKCHAN_IP="$ST
 The microphone service records 16-bit mono WAV with a pre-trigger ring buffer.
 It uses RMS thresholds to trigger recording and to end after silence.
 
-- Optional [outing mode](booth-mode.md) blocks all body microphone capture,
-  including touch, VAD and post-playback restart. The explicit MCP tool
-  `stackchan_booth_mode(enabled=true/false)` uses `GET/POST /booth` through either
-  transport. Its setting survives reboot; touch feedback remains local, speaker
-  output remains usable, and the existing phone frontend can provide voice input.
-  Current/pre-trigger/stored body audio is discarded on enable; audio already
-  downloaded by a host cannot be recalled by this setting.
-- A short touch can replace an in-progress ambient voice capture. It starts a
-  fresh touch recording without pre-trigger audio, so background conversation
+- Optional [outing mode](booth-mode.md) has two restricted input policies. Legacy
+  `stackchan_booth_mode(enabled=true)` remains fully muted, including touch and
+  post-playback restart; `enabled=false` remains normal ambient capture. The new
+  `mode="touch_only"` leaves the hardware microphone off until an explicit touch
+  recording, stops it afterward, and preserves the completed WAV for delivery.
+  Playback recovery does not reopen it. `mode="muted"` and `mode="normal"` are
+  the explicit equivalents of the legacy booleans; do not combine both arguments.
+  All three settings survive reboot and use `GET/POST /booth` on either transport.
+  Policy changes clear current/pre-trigger/stored audio; completed touch-only
+  recordings are not cleared by routine idle cleanup. Already downloaded audio
+  cannot be recalled. Speaker output and the phone frontend remain usable.
+- A tap or stationary hold starts recording on release, using the same admission
+  path; crossing the hold threshold alone does not record. Swipe releases stay
+  excluded. Fully muted mode gives local feedback only, with no capture;
+  touch-only mode uses the same release-triggered recording as normal mode.
+- Either recording release can replace an in-progress ambient voice capture. It
+  starts a fresh touch recording without pre-trigger audio, so background conversation
   does not gain touch authorization. Playback/streaming and an existing touch
   recording still reject a new touch. Runtime diagnostics expose
   `mic_recording_source` and `mic_touch_trigger_count` in `/playback/status`.
@@ -464,15 +511,32 @@ Important environment variables:
   attempt terminates its full rsync/ssh process group before retrying.
 - `TTS_ENGINE`: `fish-audio` or `edge-tts`.
 - `FISH_AUDIO_KEY`: required for Fish Audio TTS/ASR.
+- `STACKCHAN_FISH_ASR_MODEL`: file ASR model, `transcribe-1-pro` by default;
+  `transcribe-1` selects the legacy model for rollback. Other values fail at
+  configuration load instead of silently falling back at the provider. This
+  affects automatic microphone polling, MCP listening and voice uploads, not
+  TTS. Pro sends an explicit model HTTP header with diarization, audio-event
+  tags and timestamps disabled. The caller's language hint is unchanged and
+  is not a forced language. Errors are not automatically retried on another
+  model. Reload idle consumers after changing it; no firmware flash is needed.
+  The voice bridge logs its selected model at startup, and MCP configuration
+  diagnostics report it under `asr.model` without exposing credentials.
 - `EDGE_TTS_BIN`: path to `edge-tts` when using the edge TTS fallback.
 - `STACKCHAN_AUDIO_MODE`: `wav` by default; use `auto` to try PCM with WAV
-  fallback or `pcm` to force PCM without fallback.
+  fallback or `pcm` to force PCM without fallback. `paused` makes `stackchan_say`
+  return without synthesis, tracking, or device commands. Reload the MCP process
+  after changing this setting. It does not stop already-playing audio or block
+  direct firmware API calls; it is a reversible host-side troubleshooting pause.
 - `STACKCHAN_PCM_TRANSPORT`: `tcp` by default when PCM mode is enabled; use
   `auto` for TCP/staged fallback, `staged` to force HTTP staged PCM, or
   `tcp`/`udp` to require a specific stream path. UDP is experimental and only
   used when explicitly selected.
 - `STACKCHAN_PCM_STREAM_PORT`: TCP PCM port, default `9090`.
 - `STACKCHAN_SAVE_PCM`: set to `1` to save streamed PCM diagnostic files.
+- `STACKCHAN_SAVE_PLAYBACK_DIAGNOSTICS`: set to `1` to retain host playback
+  diagnostic metadata on disk. By default the bounded history is in memory.
+  Newly downloaded microphone recordings are stored outside the speech file
+  server's directory. Only generated speech WAV files are served over HTTP.
 - `STACKCHAN_PCM_GAIN`: PCM streaming gain before playback, default `1.0`.
 - `STACKCHAN_PCM_LIMIT`: PCM streaming peak limit as full-scale ratio, default
   `0.90`.
@@ -490,6 +554,25 @@ preferred live diagnostic for playback bugs because it does not consume
 recordings and reports queue depth, PCM state, microphone state, gesture state,
 heap, and PSRAM. For WAV download failures, compare `download_in_flight` with
 `download_age_ms`; `download_watchdog_ms` reports the final recovery threshold.
+
+`stackchan_power_status()` reads that same endpoint once and returns allowlisted
+BSP INA226 voltage (V), current (A), uptime/reset and Wi-Fi diagnostics without
+audio tokens. Negative BSP current is into the battery; positive is out. Charge
+percentage and direct charger state are unknown/null, not inferred from voltage.
+Battery reads are skipped while the camera owns I2C. Existing playback-status
+text includes these power fields too. This does not change power settings or
+install a polling loop.
+
+For relay 409/503/504 failures, inspect authenticated `GET /relay/status`
+before retrying or restarting. Its cached `diagnostics` keeps 128 metadata-only
+events plus the last disconnect, including busy-owner path/age, response/binary
+stage and fixed disconnect category. No device probe, media, request/response
+body, query value or credential is retained. This is an in-memory diagnostic,
+not proof that a camera/network defect is repaired; relay restart clears it.
+Use `GET /audio/status` for health checks; `GET /audio` consumes a recording.
+See the [outbound gateway contract](outbound-channel.md#gateway-contract) for
+the opt-in snapshot wait: the relay can wait behind a read, but it never
+resends a snapshot after dispatch.
 
 Run in stdio mode:
 
