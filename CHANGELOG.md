@@ -23,7 +23,7 @@ firmware compatibility scheme is introduced.
 - AnimatedGIF is pinned exactly for reproducible PlatformIO resolution.
 - Unused direct firmware dependencies were removed while keeping the resolved
   transitive dependency inventory documented.
-- Releases now require annotated `vYYYY.MM.DD` tags at `origin/master` HEAD and
+- Releases now require annotated `vYYYY.MM.DD` tags at `origin/main` HEAD and
   publish checksums, license notices, Python packages and SBOM, and the
   PlatformIO package inventory.
 

@@ -34,7 +34,7 @@ jobs:
             exit 1
           fi
 
-          git fetch --force --tags origin "+refs/heads/master:refs/remotes/origin/master"
+          git fetch --force --tags origin "+refs/heads/main:refs/remotes/origin/main"
 
           tag_object_type="$(git for-each-ref "refs/tags/${tag_name}" --format='%(objecttype)')"
           if [[ "${tag_object_type}" != "tag" ]]; then
@@ -43,12 +43,12 @@ jobs:
           fi
 
           tag_commit="$(git rev-list -n 1 "${tag_name}")"
-          master_commit="$(git rev-parse "refs/remotes/origin/master")"
+          main_commit="$(git rev-parse "refs/remotes/origin/main")"
 
-          if [[ "${tag_commit}" != "${master_commit}" ]]; then
-            echo "Release tag ${tag_name} must point to origin/master HEAD." >&2
+          if [[ "${tag_commit}" != "${main_commit}" ]]; then
+            echo "Release tag ${tag_name} must point to origin/main HEAD." >&2
             echo "tag commit:    ${tag_commit}" >&2
-            echo "origin/master: ${master_commit}" >&2
+            echo "origin/main: ${main_commit}" >&2
             exit 1
           fi
 

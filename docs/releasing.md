@@ -1,8 +1,8 @@
 # Releasing Stack-chan MCP
 
 Releases use annotated date-based tags in the exact form `vYYYY.MM.DD`, such
-as `v2026.08.06`. Create releases from a clean, up-to-date `master` branch
-only, and only when the tag points at the current `origin/master` HEAD commit.
+as `v2026.08.06`. Create releases from a clean, up-to-date `main` branch
+only, and only when the tag points at the current `origin/main` HEAD commit.
 
 ## Pre-release checklist
 
@@ -21,11 +21,11 @@ only, and only when the tag points at the current `origin/master` HEAD commit.
 6. Verify the firmware on the supported CoreS3 hardware without consuming a
    pending recording accidentally. Use `/audio/status`, not `GET /audio`, for
    the non-destructive readiness check.
-7. Confirm the release commit is exactly the current `origin/master` HEAD:
+7. Confirm the release commit is exactly the current `origin/main` HEAD:
 
    ```bash
-   git fetch origin master --tags
-   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)"
+   git fetch origin main --tags
+   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
    ```
 
 8. Create an annotated tag on that commit and push it:
@@ -37,7 +37,7 @@ only, and only when the tag points at the current `origin/master` HEAD commit.
 
 The release workflow rebuilds the firmware from source, runs the repository
 quality gates, verifies the strict tag format, rejects lightweight tags,
-confirms that the tagged commit matches `origin/master` HEAD, publishes the
+confirms that the tagged commit matches `origin/main` HEAD, publishes the
 firmware binary and ELF together with `LICENSE` and
 `THIRD_PARTY_NOTICES.md`, builds and publishes the Python wheel and source
 distribution, exports a reproducible Python CycloneDX SBOM to

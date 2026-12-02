@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/migratorywhale/stackchan-mcp/security/advisories/new
     about: Report vulnerabilities privately instead of opening a public issue.
   - name: Support guidance
-    url: https://github.com/migratorywhale/stackchan-mcp/blob/master/SUPPORT.md
+    url: https://github.com/migratorywhale/stackchan-mcp/blob/main/SUPPORT.md
     about: Read support boundaries, privacy guidance, and debugging expectations.

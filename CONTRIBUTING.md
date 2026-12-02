@@ -109,7 +109,7 @@ For breaking changes, add `!` after the type or scope and include a
 
 ## Branching
 
-Use short-lived topic branches and merge through protected `master`. The
+Use short-lived topic branches and merge through protected `main`. The
 recommended branch prefixes are `feat/`, `fix/`, `ci/`, `docs/`, `chore/`,
 `deps/`, and temporary `experiment/` branches for hardware or protocol
 exploration.
