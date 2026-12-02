@@ -286,7 +286,7 @@ def test_build_snapshot_wraps_manifest_with_github_metadata() -> None:
     snapshot = build_snapshot(
         sample_lock(),
         sha="a" * 40,
-        ref="refs/heads/master",
+        ref="refs/heads/main",
         job_id="123.1",
         correlator="security_dependency-submission",
         detector_url="https://github.com/example/demo",
@@ -295,7 +295,7 @@ def test_build_snapshot_wraps_manifest_with_github_metadata() -> None:
     )
 
     assert snapshot["sha"] == "a" * 40
-    assert snapshot["ref"] == "refs/heads/master"
+    assert snapshot["ref"] == "refs/heads/main"
     assert snapshot["job"] == {
         "id": "123.1",
         "correlator": "security_dependency-submission",

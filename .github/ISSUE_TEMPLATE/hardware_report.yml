@@ -48,7 +48,7 @@ body:
     id: firmware
     attributes:
       label: Firmware commit, branch, or release
-      placeholder: master @ abc1234
+      placeholder: main @ abc1234
   - type: checkboxes
     id: privacy
     attributes:
