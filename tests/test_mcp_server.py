@@ -1464,7 +1464,8 @@ def test_choose_pcm_segment_cut_prefers_zero_crossing():
     assert cut == 3 * PCM_SAMPLE_WIDTH
 
 
-def test_iter_fish_pcm_stream_requests_pcm_chunks(monkeypatch):
+@pytest.mark.parametrize("model", ["", "s2.1-pro"])
+def test_iter_fish_pcm_stream_requests_pcm_chunks(monkeypatch, model):
     request_kwargs = {}
 
     class FakeResponse:
@@ -1487,10 +1488,12 @@ def test_iter_fish_pcm_stream_requests_pcm_chunks(monkeypatch):
 
     monkeypatch.setattr(audio_processing.requests, "post", fake_post)
 
-    chunks = list(audio_processing.iter_fish_pcm_stream("hello", "en", make_config()))
+    chunks = list(audio_processing.iter_fish_pcm_stream("hello", "en", make_config(fish_tts_model=model)))
 
     assert chunks == [b"\x01\x00", b"\x02\x00"]
     assert request_kwargs["args"] == ("https://api.fish.audio/v1/tts",)
+    assert request_kwargs["kwargs"]["headers"].get("model") == (model or None)
+    assert request_kwargs["kwargs"]["json"]["reference_id"] == "en-model"
     assert request_kwargs["kwargs"]["json"]["format"] == "pcm"
     assert request_kwargs["kwargs"]["json"]["sample_rate"] == 24000
     assert request_kwargs["kwargs"]["stream"] is True
