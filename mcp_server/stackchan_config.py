@@ -153,6 +153,7 @@ class StackchanConfig:
     elevenlabs_similarity: float = 0.75
     elevenlabs_tts_timeout: float = 30.0
     fish_asr_model: str = "transcribe-1-pro"
+    fish_tts_model: str = ""
 
 
 VALID_AUDIO_MODES = {"auto", "pcm", "wav", "paused"}
@@ -224,6 +225,7 @@ def config_summary(config: StackchanConfig) -> dict[str, Any]:
         "tts": {
             "engine": config.tts_engine,
             "edge_tts_bin": config.edge_tts_bin,
+            "fish_tts_model": config.fish_tts_model or None,
             "fish_audio_key_configured": bool(config.fish_audio_key),
             "fish_audio_model_zh_configured": bool(config.fish_audio_model_zh),
             "fish_audio_model_en_configured": bool(config.fish_audio_model_en),
@@ -415,6 +417,7 @@ def load_config() -> StackchanConfig:
         edge_tts_bin=os.environ.get("EDGE_TTS_BIN", "edge-tts"),
         fish_audio_key=os.environ.get("FISH_AUDIO_KEY", ""),
         fish_asr_model=fish_asr_model,
+        fish_tts_model=os.environ.get("FISH_AUDIO_TTS_MODEL", "").strip(),
         fish_audio_model_zh=os.environ.get("FISH_AUDIO_MODEL_ZH", ""),
         fish_audio_model_en=os.environ.get("FISH_AUDIO_MODEL_EN", ""),
         elevenlabs_api_key=os.environ.get("ELEVENLABS_API_KEY", ""),

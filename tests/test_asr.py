@@ -39,9 +39,10 @@ def test_asr_model_typo_fails_instead_of_silently_selecting_old_model(config, mo
         stackchan_config.load_config()
 
 
-def test_existing_positional_config_constructor_keeps_its_layout(config):
+@pytest.mark.parametrize("absent", [{"fish_asr_model", "fish_tts_model"}, {"fish_tts_model"}])
+def test_existing_positional_config_constructor_keeps_its_layout(config, absent):
     previous = [getattr(config, item.name) for item in fields(config)
-                if item.name != "fish_asr_model"]
+                if item.name not in absent]
     assert stackchan_config.StackchanConfig(*previous) == config
 
 

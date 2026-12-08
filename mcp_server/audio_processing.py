@@ -134,6 +134,13 @@ def tts_edge(text: str, lang: str, config: StackchanConfig) -> Path:
         temp_wav_path.unlink(missing_ok=True)
 
 
+def fish_tts_headers(config: StackchanConfig) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {config.fish_audio_key}", "Content-Type": "application/json"}
+    if config.fish_tts_model:
+        headers["model"] = config.fish_tts_model
+    return headers
+
+
 def tts_fish(text: str, lang: str, config: StackchanConfig) -> Path:
     model_id = config.fish_audio_model_zh if lang == "zh" else config.fish_audio_model_en
     stem = new_tts_stem()
@@ -143,10 +150,7 @@ def tts_fish(text: str, lang: str, config: StackchanConfig) -> Path:
     try:
         resp = requests.post(
             "https://api.fish.audio/v1/tts",
-            headers={
-                "Authorization": f"Bearer {config.fish_audio_key}",
-                "Content-Type": "application/json",
-            },
+            headers=fish_tts_headers(config),
             json={
                 "text": text,
                 "reference_id": model_id,
@@ -312,11 +316,7 @@ def iter_fish_pcm_stream(text: str, lang: str, config: StackchanConfig):
     model_id = config.fish_audio_model_zh if lang == "zh" else config.fish_audio_model_en
     resp = requests.post(
         "https://api.fish.audio/v1/tts",
-        headers={
-            "Authorization": f"Bearer {config.fish_audio_key}",
-            "Content-Type": "application/json",
-            "Accept": PCM_CONTENT_TYPE,
-        },
+        headers={**fish_tts_headers(config), "Accept": PCM_CONTENT_TYPE},
         json={
             "text": text,
             "reference_id": model_id,
